@@ -3,7 +3,8 @@
 // come from a JSON file like {"b0->b1": {"drop": 0.2}} that is reread every
 // 100 ms; with no file, sends pass through unchanged. Each message is sent
 // by exactly one process, so sender-side rules cover both directions of
-// every link. Only the Go standard library is used, per the proposal.
+// every link. See rules.example.json for a sample. Only the Go standard
+// library is used, per the proposal.
 package faultnet
 
 import (

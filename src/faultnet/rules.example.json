@@ -1,0 +1,5 @@
+{
+  "b0->b1": {"drop": 0.2, "delay": "5ms", "jitter": "10ms"},
+  "b0->b2": {"block": true},
+  "b1->b0": {"dup": 0.1}
+}
