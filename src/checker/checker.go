@@ -79,7 +79,8 @@ func checkS1(events []history.Event, logs [][]timber.Record) []Violation {
 
 // checkS2 checks order without gaps: between restarts, a reader receives
 // each topic's records in increasing number, starting at the number it
-// asked for, with none skipped or repeated.
+// asked for, with none skipped or repeated. A record from a topic the reader
+// has no recorded read of is reported too, since its order can't be checked.
 func checkS2(events []history.Event) []Violation {
 	var vs []Violation
 	// next[reader][topic] is the topic number that reader must receive next.
@@ -105,17 +106,24 @@ func checkS2(events []history.Event) []Violation {
 			}
 
 		case e.Op == history.Read && e.Phase == history.OK:
+			if next[e.Proc] == nil {
+				next[e.Proc] = map[string]uint64{}
+			}
 			for _, r := range e.Records {
 				want, ok := next[e.Proc][r.Topic]
-				if !ok {
-					continue // a topic the reader never asked for
-				}
-				if r.TopicNum != want {
+				switch {
+				case !ok:
+					// The reader never asked for this topic, or the
+					// recording lost where it started. Either way the order
+					// can't be checked, and that must not pass as clean.
+					vs = append(vs, Violation{"S2", fmt.Sprintf("%s received %s#%d with no recorded read of %s",
+						e.Proc, r.Topic, r.TopicNum, r.Topic)})
+				case r.TopicNum != want:
 					vs = append(vs, Violation{"S2", fmt.Sprintf("%s received %s#%d, expected %s#%d",
 						e.Proc, r.Topic, r.TopicNum, r.Topic, want)})
 				}
-				// Continue from the record received, so one gap is reported
-				// once rather than for every record after it.
+				// Continue from the record received, so one problem is
+				// reported once rather than for every record after it.
 				next[e.Proc][r.Topic] = r.TopicNum + 1
 			}
 		}

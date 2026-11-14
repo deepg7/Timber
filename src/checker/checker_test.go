@@ -129,6 +129,11 @@ func TestCheck(t *testing.T) {
 			),
 			want: "S2",
 		},
+		{
+			name:   "a read with no recorded start",
+			events: []history.Event{{Proc: "reader-1", Op: history.Read, Phase: history.OK, Records: []timber.Record{o0}}},
+			want:   "S2",
+		},
 
 		// S4: durability.
 		{
