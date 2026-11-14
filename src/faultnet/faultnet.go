@@ -104,11 +104,11 @@ func (n *Net) Send(conn net.Conn, to string, msg timber.Message) error {
 		if d := n.sampleDelay(r); d > 0 {
 			time.Sleep(d)
 		}
-		// Serialize post-delay writes so concurrent frames cannot interleave.
-		n.mu.Lock()
-		err := timber.WriteMessage(conn, msg)
-		n.mu.Unlock()
-		if err != nil {
+		// No lock here: WriteMessage sends the whole frame in one Write, and
+		// Go's net.Conn implementations never interleave two Writes on one
+		// connection. A lock shared by all links would let a write blocked
+		// on one frozen peer stall the sends to every other peer.
+		if err := timber.WriteMessage(conn, msg); err != nil {
 			return err
 		}
 	}
