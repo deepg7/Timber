@@ -7,8 +7,9 @@ import (
 	"io"
 )
 
-// maxMessageSize bounds one framed message. Records are at most 1 MiB and
-// batches are capped by Read.MaxRecords, so 16 MiB is ample headroom.
+// maxMessageSize bounds one framed message. The largest messages are read
+// replies, and the broker caps those at 8 MiB of record data, which is
+// under 11 MiB once JSON encodes it as base64.
 const maxMessageSize = 16 << 20
 
 // WriteMessage writes one message as a 4-byte big-endian length followed
