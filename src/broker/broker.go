@@ -2,12 +2,14 @@
 // storage.Log and serves publishers and readers over TCP, one framed
 // timber.Message per request.
 //
-// Sprint 1 has a fixed leader (a flag, epoch always 1). A publish is
-// acknowledged only once the commit index covers it (S4), where the commit
-// index is the highest record count that a majority of brokers hold. Only
-// the leader's own count is known in this step, so a one-broker cluster
-// commits immediately; PR 7 adds the followers' counts. A broker that is
-// not the leader replies NotLeader to every client request.
+// Sprint 1 has a fixed leader (a flag, epoch always 1). The leader
+// replicates to every follower with one connection each (replicate.go):
+// it sends Appends and Commits, and the commit index is the highest count
+// that a majority of brokers have stored. A publish is acknowledged only
+// once the commit index covers it (S4), so with a majority down, writes
+// stop until they return — by plan, since Sprint 1 replaces no leader.
+// Followers reply NotLeader to client requests and store what the leader
+// pushes.
 package broker
 
 import (
@@ -42,6 +44,12 @@ type Broker struct {
 	stored   []uint64      // stored[i]: how many records broker i holds
 	commit   uint64        // number of committed records; only grows
 	commitCh chan struct{} // closed and replaced whenever commit moves
+
+	// appendedCh is closed and replaced whenever the log grows, so the
+	// replicators push new records without waiting for their 100 ms tick.
+	appendedCh chan struct{}
+
+	quit chan struct{} // closed by Close, stops the leader's replicators
 }
 
 // New opens the broker's log in data and prepares it to serve clients.
@@ -53,7 +61,7 @@ func New(id, leader int, peers []string, data string, pollTimeout time.Duration)
 	}
 	stored := make([]uint64, len(peers))
 	stored[id] = log.Len() // records recovered from disk count as stored
-	return &Broker{
+	b := &Broker{
 		id:          id,
 		leader:      leader,
 		peers:       peers,
@@ -61,12 +69,25 @@ func New(id, leader int, peers []string, data string, pollTimeout time.Duration)
 		log:         log,
 		stored:      stored,
 		commitCh:    make(chan struct{}),
-	}, nil
+		appendedCh:  make(chan struct{}),
+		quit:        make(chan struct{}),
+	}
+	if id == leader {
+		for i := range peers {
+			if i != leader {
+				go b.replicate(i) // keeps follower i current; PR 7
+			}
+		}
+	}
+	return b, nil
 }
 
-// Close closes the log. It does not stop Serve; Sprint 1 brokers are
-// stopped by killing the process.
-func (b *Broker) Close() error { return b.log.Close() }
+// Close stops the replicators and closes the log. It does not stop Serve;
+// Sprint 1 brokers are stopped by killing the process.
+func (b *Broker) Close() error {
+	close(b.quit)
+	return b.log.Close()
+}
 
 // Serve accepts connections until l closes. Each connection runs in its
 // own goroutine and carries one request at a time.
@@ -94,6 +115,9 @@ func (b *Broker) serveConn(conn net.Conn) {
 		if err != nil {
 			return
 		}
+		if reply == nil {
+			continue // Commit and fenced Append get no reply
+		}
 		if err := timber.WriteMessage(conn, reply); err != nil {
 			return
 		}
@@ -113,9 +137,12 @@ func (b *Broker) handle(msg timber.Message) (timber.Message, error) {
 		return b.publish(m)
 	case *timber.Read:
 		return b.read(m)
+	case *timber.Append:
+		return b.append(m)
+	case *timber.Commit:
+		return b.applyCommit(m)
 	default:
-		// Append and Commit arrive on broker-to-broker links in PR 7.
-		// A client sending one here is broken.
+		// Any other message on a client connection is broken.
 		return nil, fmt.Errorf("broker: cannot handle %T", msg)
 	}
 }
@@ -146,10 +173,11 @@ func (b *Broker) publish(m *timber.Publish) (timber.Message, error) {
 	}
 	b.stored[b.id] = b.log.Len()
 	b.setCommit()
+	close(b.appendedCh) // wake the replicators: there is something to push
+	b.appendedCh = make(chan struct{})
 
-	// A publish is acknowledged only once committed (S4). With one broker
-	// this is already true; with more it waits for the followers, which is
-	// PR 7. Until then a multi-broker publish waits for a client timeout.
+	// A publish is acknowledged only once committed (S4): the follower
+	// replicators ack stored counts into setCommit, which wakes this wait.
 	pos := rec.GlobalPos
 	for b.commit <= pos {
 		ch := b.commitCh

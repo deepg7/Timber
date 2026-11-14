@@ -31,7 +31,8 @@ type Publish struct {
 }
 
 // PublishAck tells the publisher the record is committed (S4) and reports
-// the numbers the record carries. A retried publish gets the same numbers.
+// the numbers the record carries. A retried publish may be stored a second
+// time with new numbers (S6 bounds when that can happen).
 type PublishAck struct {
 	Topic     string
 	TopicNum  uint64
@@ -44,15 +45,18 @@ type Append struct {
 	Records []Record // Records[i].GlobalPos == Records[0].GlobalPos + i
 }
 
-// AppendAck tells the leader everything up to UpTo is durable on this
-// follower.
+// AppendAck tells the leader how many records this follower has stored.
+// UpTo is exclusive: records 0..UpTo-1 are on disk, so 0 also covers the
+// empty log. The follower always reports its full count, which is how a
+// restarted or wiped follower tells the leader where to resume.
 type AppendAck struct {
 	Epoch uint64
 	UpTo  uint64
 }
 
-// Commit tells a follower everything up to UpTo is committed. Only
-// committed records are acknowledged to publishers or served to readers.
+// Commit tells a follower that records 0..UpTo-1 are committed (UpTo is
+// exclusive). Only committed records are acknowledged to publishers or
+// served to readers.
 type Commit struct {
 	Epoch uint64
 	UpTo  uint64
