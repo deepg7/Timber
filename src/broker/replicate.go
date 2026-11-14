@@ -84,7 +84,10 @@ func (b *Broker) replicateConn(i int, conn net.Conn) error {
 				errs <- fmt.Errorf("broker: follower %d sent %T", i, msg)
 				return
 			}
-			acks <- ack.UpTo
+			select {
+			case acks <- ack.UpTo:
+			default:
+			}
 		}
 	}()
 
