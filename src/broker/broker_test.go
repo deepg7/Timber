@@ -1,0 +1,254 @@
+package broker
+
+import (
+	"bytes"
+	"net"
+	"testing"
+	"time"
+
+	"p3/timber"
+)
+
+// startLeader runs a one-broker cluster (the leader alone) in the test and
+// returns its address.
+func startLeader(t *testing.T, pollTimeout time.Duration) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := New(0, 0, []string{ln.Addr().String()}, t.TempDir(), pollTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go b.Serve(ln)
+	t.Cleanup(func() { b.Close() })
+	return ln.Addr().String()
+}
+
+// call sends one message to addr and returns the reply.
+func call(t *testing.T, addr string, msg timber.Message) timber.Message {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := timber.WriteMessage(conn, msg); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := timber.ReadMessage(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reply
+}
+
+func publish(t *testing.T, addr, topic, data string) *timber.PublishAck {
+	t.Helper()
+	reply := call(t, addr, &timber.Publish{Topic: topic, Data: []byte(data), PublisherID: "pub-1"})
+	ack, ok := reply.(*timber.PublishAck)
+	if !ok {
+		t.Fatalf("publish on %s: got %T, want PublishAck", topic, reply)
+	}
+	return ack
+}
+
+func read(t *testing.T, addr string, positions map[string]uint64, max int) []timber.Record {
+	t.Helper()
+	reply := call(t, addr, &timber.Read{Positions: positions, MaxRecords: max})
+	batch, ok := reply.(*timber.ReadBatch)
+	if !ok {
+		t.Fatalf("read: got %T, want ReadBatch", reply)
+	}
+	return batch.Records
+}
+
+// TestTwoTopics publishes to two topics and reads them back: numbers are
+// independent per topic, and one read returns both, merged in global
+// order.
+func TestTwoTopics(t *testing.T) {
+	addr := startLeader(t, time.Second)
+
+	if ack := publish(t, addr, "orders", "a"); ack.TopicNum != 0 || ack.GlobalPos != 0 {
+		t.Fatalf("first orders publish acked %s#%d@%d, want orders#0@0", ack.Topic, ack.TopicNum, ack.GlobalPos)
+	}
+	if ack := publish(t, addr, "payments", "p"); ack.TopicNum != 0 || ack.GlobalPos != 1 {
+		t.Fatalf("first payments publish acked %s#%d@%d, want payments#0@1", ack.Topic, ack.TopicNum, ack.GlobalPos)
+	}
+	if ack := publish(t, addr, "orders", "b"); ack.TopicNum != 1 || ack.GlobalPos != 2 {
+		t.Fatalf("second orders publish acked %s#%d@%d, want orders#1@2", ack.Topic, ack.TopicNum, ack.GlobalPos)
+	}
+
+	recs := read(t, addr, map[string]uint64{"orders": 0, "payments": 0}, 0)
+	want := []struct {
+		topic string
+		num   uint64
+		data  string
+	}{{"orders", 0, "a"}, {"payments", 0, "p"}, {"orders", 1, "b"}}
+	if len(recs) != len(want) {
+		t.Fatalf("read returned %d records, want %d", len(recs), len(want))
+	}
+	for i, w := range want {
+		r := recs[i]
+		if r.Topic != w.topic || r.TopicNum != w.num || string(r.Data) != w.data {
+			t.Errorf("record %d is %s#%d %q, want %s#%d %q", i, r.Topic, r.TopicNum, r.Data, w.topic, w.num, w.data)
+		}
+		if got := r.GlobalPos; got != uint64(i) {
+			t.Errorf("record %d has global position %d, records are out of order", i, got)
+		}
+	}
+}
+
+// TestMaxRecords caps the batch, and the next read continues where it
+// stopped.
+func TestMaxRecords(t *testing.T) {
+	addr := startLeader(t, time.Second)
+	for _, s := range []string{"a", "b", "c"} {
+		publish(t, addr, "orders", s)
+	}
+
+	recs := read(t, addr, map[string]uint64{"orders": 0}, 2)
+	if len(recs) != 2 || string(recs[1].Data) != "b" {
+		t.Fatalf("capped read returned %d records, want the first 2", len(recs))
+	}
+
+	recs = read(t, addr, map[string]uint64{"orders": 2}, 0)
+	if len(recs) != 1 || string(recs[0].Data) != "c" {
+		t.Fatalf("read from #2 returned %d records, want just #2", len(recs))
+	}
+}
+
+// TestLongPollWake parks a read on an empty topic, publishes, and checks
+// the read returns within 100 ms of the publish.
+func TestLongPollWake(t *testing.T) {
+	addr := startLeader(t, 5*time.Second)
+
+	type result struct {
+		recs []timber.Record
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if err := timber.WriteMessage(conn, &timber.Read{Positions: map[string]uint64{"orders": 0}}); err != nil {
+			done <- result{err: err}
+			return
+		}
+		reply, err := timber.ReadMessage(conn)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		done <- result{recs: reply.(*timber.ReadBatch).Records}
+	}()
+
+	time.Sleep(100 * time.Millisecond) // let the read park on the commit channel
+	start := time.Now()
+	publish(t, addr, "orders", "wake")
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("long-poll read: %v", res.err)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("read woke %v after the publish, want within 100 ms", elapsed)
+	}
+	if len(res.recs) != 1 || string(res.recs[0].Data) != "wake" {
+		t.Fatalf("read returned %d records, want the published one", len(res.recs))
+	}
+}
+
+// TestReadTimeout checks that a read with nothing to return gives up after
+// the poll timeout with an empty batch.
+func TestReadTimeout(t *testing.T) {
+	addr := startLeader(t, 200*time.Millisecond)
+
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	start := time.Now()
+	if err := timber.WriteMessage(conn, &timber.Read{Positions: map[string]uint64{"orders": 0}}); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := timber.ReadMessage(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, ok := reply.(*timber.ReadBatch)
+	if !ok {
+		t.Fatalf("read: got %T, want ReadBatch", reply)
+	}
+	if len(batch.Records) != 0 {
+		t.Fatalf("timed-out read returned %d records, want none", len(batch.Records))
+	}
+	if elapsed := time.Since(start); elapsed < 150*time.Millisecond {
+		t.Fatalf("read returned after %v, want it to wait for the poll timeout", elapsed)
+	}
+}
+
+// TestNotLeader checks that a follower directs clients to the leader for
+// both publishes and reads.
+func TestNotLeader(t *testing.T) {
+	leaderAddr := "127.0.0.1:1" // the leader need not be running for this test
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	follower, err := New(1, 0, []string{leaderAddr, ln.Addr().String()}, t.TempDir(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go follower.Serve(ln)
+	t.Cleanup(func() { follower.Close() })
+
+	for _, msg := range []timber.Message{
+		&timber.Publish{Topic: "orders", Data: []byte("a")},
+		&timber.Read{Positions: map[string]uint64{"orders": 0}},
+	} {
+		reply := call(t, ln.Addr().String(), msg)
+		nl, ok := reply.(*timber.NotLeader)
+		if !ok {
+			t.Fatalf("%T: got %T, want NotLeader", msg, reply)
+		}
+		if nl.LeaderAddr != leaderAddr {
+			t.Fatalf("NotLeader points at %q, want %q", nl.LeaderAddr, leaderAddr)
+		}
+	}
+}
+
+// TestRejectsBadPublish checks that an empty topic and an oversized record
+// close the connection instead of getting an ack, and that neither consumed
+// a position: a good publish right after still acks at @0.
+func TestRejectsBadPublish(t *testing.T) {
+	addr := startLeader(t, time.Second)
+
+	reject := func(name string, msg *timber.Publish) {
+		t.Helper()
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := timber.WriteMessage(conn, msg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := timber.ReadMessage(conn); err == nil {
+			t.Fatalf("%s: broker acked instead of closing the connection", name)
+		}
+	}
+	reject("empty topic", &timber.Publish{Data: []byte("a")})
+	reject("oversized record", &timber.Publish{Topic: "orders", Data: bytes.Repeat([]byte("x"), maxRecordSize+1)})
+
+	if ack := publish(t, addr, "orders", "a"); ack.GlobalPos != 0 {
+		t.Fatalf("good publish acked @%d, want @0: a rejected publish consumed a position", ack.GlobalPos)
+	}
+}

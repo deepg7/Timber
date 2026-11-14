@@ -1,0 +1,225 @@
+// Package broker implements the Timber broker: it stores records in a
+// storage.Log and serves publishers and readers over TCP, one framed
+// timber.Message per request.
+//
+// Sprint 1 has a fixed leader (a flag, epoch always 1). A publish is
+// acknowledged only once the commit index covers it (S4), where the commit
+// index is the highest record count that a majority of brokers hold. Only
+// the leader's own count is known in this step, so a one-broker cluster
+// commits immediately; PR 7 adds the followers' counts. A broker that is
+// not the leader replies NotLeader to every client request.
+package broker
+
+import (
+	"fmt"
+	"net"
+	"sort"
+	"sync"
+	"time"
+
+	"p3/storage"
+	"p3/timber"
+)
+
+// maxRecordSize is the largest record a broker accepts (1 MiB, per the
+// proposal). A publish over it, or with an empty topic, is refused by
+// closing the connection; the client library rejects both before sending.
+const maxRecordSize = 1 << 20
+
+// defaultMaxRecords caps a read batch when the request does not say.
+const defaultMaxRecords = 100
+
+// Broker is one broker process. Serve handles client connections; it is
+// safe for concurrent use.
+type Broker struct {
+	id          int
+	leader      int
+	peers       []string
+	pollTimeout time.Duration
+	log         *storage.Log
+
+	mu       sync.Mutex
+	stored   []uint64      // stored[i]: how many records broker i holds
+	commit   uint64        // number of committed records; only grows
+	commitCh chan struct{} // closed and replaced whenever commit moves
+}
+
+// New opens the broker's log in data and prepares it to serve clients.
+// peers[leader] is the fixed Sprint 1 leader; this broker is peers[id].
+func New(id, leader int, peers []string, data string, pollTimeout time.Duration) (*Broker, error) {
+	log, err := storage.Open(data)
+	if err != nil {
+		return nil, err
+	}
+	stored := make([]uint64, len(peers))
+	stored[id] = log.Len() // records recovered from disk count as stored
+	return &Broker{
+		id:          id,
+		leader:      leader,
+		peers:       peers,
+		pollTimeout: pollTimeout,
+		log:         log,
+		stored:      stored,
+		commitCh:    make(chan struct{}),
+	}, nil
+}
+
+// Close closes the log. It does not stop Serve; Sprint 1 brokers are
+// stopped by killing the process.
+func (b *Broker) Close() error { return b.log.Close() }
+
+// Serve accepts connections until l closes. Each connection runs in its
+// own goroutine and carries one request at a time.
+func (b *Broker) Serve(l net.Listener) error {
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			return err
+		}
+		go b.serveConn(conn)
+	}
+}
+
+// serveConn handles one connection: read a message, handle it, reply.
+// Any error — a broken frame, a refused request, a failed write — closes
+// the connection, because there is nothing safe to reply with.
+func (b *Broker) serveConn(conn net.Conn) {
+	defer conn.Close()
+	for {
+		msg, err := timber.ReadMessage(conn)
+		if err != nil {
+			return
+		}
+		reply, err := b.handle(msg)
+		if err != nil {
+			return
+		}
+		if err := timber.WriteMessage(conn, reply); err != nil {
+			return
+		}
+	}
+}
+
+// handle routes one request to its handler.
+func (b *Broker) handle(msg timber.Message) (timber.Message, error) {
+	if b.id != b.leader {
+		switch msg.(type) {
+		case *timber.Publish, *timber.Read:
+			return &timber.NotLeader{LeaderAddr: b.peers[b.leader]}, nil
+		}
+	}
+	switch m := msg.(type) {
+	case *timber.Publish:
+		return b.publish(m)
+	case *timber.Read:
+		return b.read(m)
+	default:
+		// Append and Commit arrive on broker-to-broker links in PR 7.
+		// A client sending one here is broken.
+		return nil, fmt.Errorf("broker: cannot handle %T", msg)
+	}
+}
+
+// publish stores one record and acknowledges it once committed.
+func (b *Broker) publish(m *timber.Publish) (timber.Message, error) {
+	if m.Topic == "" {
+		return nil, fmt.Errorf("broker: empty topic")
+	}
+	if len(m.Data) > maxRecordSize {
+		return nil, fmt.Errorf("broker: record of %d bytes exceeds the %d-byte limit", len(m.Data), maxRecordSize)
+	}
+
+	b.mu.Lock()
+	rec := timber.Record{
+		GlobalPos:   b.log.Len(),
+		Topic:       m.Topic,
+		TopicNum:    b.log.TopicLen(m.Topic),
+		Data:        m.Data,
+		PublisherID: m.PublisherID,
+		Seq:         m.Seq,
+	}
+	if err := b.log.Append([]timber.Record{rec}); err != nil {
+		b.mu.Unlock()
+		// Append fsynced before returning, but reported a failure, so the
+		// record may or may not be on disk. Refuse everything from now on.
+		return nil, err
+	}
+	b.stored[b.id] = b.log.Len()
+	b.setCommit()
+
+	// A publish is acknowledged only once committed (S4). With one broker
+	// this is already true; with more it waits for the followers, which is
+	// PR 7. Until then a multi-broker publish waits for a client timeout.
+	pos := rec.GlobalPos
+	for b.commit <= pos {
+		ch := b.commitCh
+		b.mu.Unlock()
+		<-ch
+		b.mu.Lock()
+	}
+	b.mu.Unlock()
+	return &timber.PublishAck{Topic: rec.Topic, TopicNum: rec.TopicNum, GlobalPos: rec.GlobalPos}, nil
+}
+
+// setCommit recomputes the commit index from the stored counts and wakes
+// the waiters if it moved. The count a majority hold is the middle of the
+// sorted counts. Called with mu held.
+func (b *Broker) setCommit() {
+	counts := append([]uint64(nil), b.stored...)
+	sort.Slice(counts, func(i, j int) bool { return counts[i] < counts[j] })
+	if c := counts[len(counts)/2]; c > b.commit {
+		b.commit = c
+		close(b.commitCh)
+		b.commitCh = make(chan struct{})
+	}
+}
+
+// read answers with committed records from each requested topic, merged
+// by global position and capped at MaxRecords. A read with nothing to
+// return waits for the commit index to move, up to the poll timeout, and
+// then replies with an empty batch.
+func (b *Broker) read(m *timber.Read) (timber.Message, error) {
+	max := m.MaxRecords
+	if max <= 0 {
+		max = defaultMaxRecords
+	}
+	deadline := time.Now().Add(b.pollTimeout)
+	for {
+		b.mu.Lock()
+		recs := b.committed(m.Positions, max)
+		ch := b.commitCh
+		b.mu.Unlock()
+		if len(recs) > 0 || time.Now().After(deadline) {
+			return &timber.ReadBatch{Records: recs}, nil
+		}
+		select {
+		case <-ch:
+		case <-time.After(time.Until(deadline)):
+		}
+	}
+}
+
+// committed collects the records a read can serve: for each requested
+// topic, its records from the requested number up to the commit index.
+// Called with mu held.
+func (b *Broker) committed(positions map[string]uint64, max int) []timber.Record {
+	var all []timber.Record
+	for topic, from := range positions {
+		for n := from; uint64(len(all)) < uint64(max); n++ {
+			pos, ok := b.log.TopicPos(topic, n)
+			if !ok || pos >= b.commit {
+				break // not stored yet, or stored but not committed
+			}
+			rec, err := b.log.Get(pos)
+			if err != nil {
+				break // storage failed; serve the rest and let the reader retry
+			}
+			all = append(all, rec)
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].GlobalPos < all[j].GlobalPos })
+	if len(all) > max {
+		all = all[:max]
+	}
+	return all
+}
