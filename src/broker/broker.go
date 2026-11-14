@@ -29,6 +29,15 @@ const maxRecordSize = 1 << 20
 // defaultMaxRecords caps a read batch when the request does not say.
 const defaultMaxRecords = 100
 
+// A read reply must fit in one message (16 MiB, see timber/frame.go), and
+// record data grows by a third as base64 in JSON. So a batch stops at
+// maxBatchBytes of record data, though it always holds at least one
+// record, and a reader may ask for at most maxBatchRecords records.
+const (
+	maxBatchBytes   = 8 << 20
+	maxBatchRecords = 1000
+)
+
 // Broker is one broker process. Serve handles client connections; it is
 // safe for concurrent use.
 type Broker struct {
@@ -175,14 +184,15 @@ func (b *Broker) setCommit() {
 }
 
 // read answers with committed records from each requested topic, merged
-// by global position and capped at MaxRecords. A read with nothing to
-// return waits for the commit index to move, up to the poll timeout, and
-// then replies with an empty batch.
+// by global position and capped at MaxRecords and maxBatchBytes. A read
+// with nothing to return waits for the commit index to move, up to the poll
+// timeout, and then replies with an empty batch.
 func (b *Broker) read(m *timber.Read) (timber.Message, error) {
 	max := m.MaxRecords
 	if max <= 0 {
 		max = defaultMaxRecords
 	}
+	max = min(max, maxBatchRecords)
 	deadline := time.Now().Add(b.pollTimeout)
 	for {
 		b.mu.Lock()
@@ -200,10 +210,11 @@ func (b *Broker) read(m *timber.Read) (timber.Message, error) {
 }
 
 // committed collects the records a read can serve: for each requested
-// topic, its records from the requested number up to the commit index.
-// Called with mu held.
+// topic, its records from the requested number up to the commit index,
+// until the batch holds maxBatchBytes of data. Called with mu held.
 func (b *Broker) committed(positions map[string]uint64, max int) []timber.Record {
 	var all []timber.Record
+	size := 0 // bytes of record data in all
 	for topic, from := range positions {
 		for n := from; uint64(len(all)) < uint64(max); n++ {
 			pos, ok := b.log.TopicPos(topic, n)
@@ -214,6 +225,10 @@ func (b *Broker) committed(positions map[string]uint64, max int) []timber.Record
 			if err != nil {
 				break // storage failed; serve the rest and let the reader retry
 			}
+			if len(all) > 0 && size+len(rec.Data) > maxBatchBytes {
+				break // full; the reader gets this record in its next read
+			}
+			size += len(rec.Data)
 			all = append(all, rec)
 		}
 	}
