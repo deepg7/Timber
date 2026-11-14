@@ -7,11 +7,10 @@ import (
 	"io"
 )
 
-// maxMessageSize bounds one framed message. A record is at most 1 MiB
-// (~1.4 MiB as base64 in JSON), and a batch can hold up to MaxRecords of
-// them, so the limit must cover a whole default batch of large records,
-// not just one. 256 MiB is the worst legal case with headroom.
-const maxMessageSize = 256 << 20
+// maxMessageSize bounds one framed message. The largest messages are read
+// replies, and the broker caps those at 8 MiB of record data, which is
+// under 11 MiB once JSON encodes it as base64.
+const maxMessageSize = 16 << 20
 
 // WriteMessage writes one message as a 4-byte big-endian length followed
 // by its JSON envelope. w must accept the whole buffer in one call

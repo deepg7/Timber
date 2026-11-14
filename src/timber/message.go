@@ -5,6 +5,10 @@ package timber
 
 import "encoding/json"
 
+// MaxRecordSize is the largest Data a record may carry. Clients check it
+// before sending, and brokers reject larger publishes.
+const MaxRecordSize = 1 << 20
+
 // Record is one record in the global log. A committed record never changes
 // (S1, S3): its identity across topics is GlobalPos and within its topic is
 // (Topic, TopicNum). A retried publish carries the same (PublisherID, Seq)

@@ -252,3 +252,29 @@ func TestRejectsBadPublish(t *testing.T) {
 		t.Fatalf("good publish acked @%d, want @0: a rejected publish consumed a position", ack.GlobalPos)
 	}
 }
+
+// TestLargeRecordsSpanBatches publishes more full-size records than one
+// message can carry. Reads must split them across batches instead of
+// building a reply too large to send.
+func TestLargeRecordsSpanBatches(t *testing.T) {
+	addr := startLeader(t, time.Second)
+	const n = 12 // 12 MiB of data is over the 16 MiB message limit as base64
+	big := string(bytes.Repeat([]byte("x"), maxRecordSize))
+	for range n {
+		publish(t, addr, "big", big)
+	}
+
+	var next uint64
+	for next < n {
+		recs := read(t, addr, map[string]uint64{"big": next}, 0)
+		if len(recs) == 0 || len(recs) > maxBatchBytes/maxRecordSize {
+			t.Fatalf("read from big#%d returned %d records, want 1 to %d", next, len(recs), maxBatchBytes/maxRecordSize)
+		}
+		for _, r := range recs {
+			if r.TopicNum != next {
+				t.Fatalf("got big#%d, want big#%d", r.TopicNum, next)
+			}
+			next++
+		}
+	}
+}
