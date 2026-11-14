@@ -205,3 +205,18 @@ func TestBadRulesFileKeepsLastGoodRules(t *testing.T) {
 	}
 	recvNone(t, ch, 300*time.Millisecond)
 }
+
+// TestFrozenPeerDoesNotBlockOthers freezes one peer, which never reads, like
+// a SIGSTOPped broker. A send to it blocks, but sends to other peers must
+// still arrive.
+func TestFrozenPeerDoesNotBlockOthers(t *testing.T) {
+	n, _ := newNet(t, "", 1)
+	frozen, frozenPeer := net.Pipe() // net.Pipe has no buffer: a write waits for a read
+	t.Cleanup(func() { frozen.Close(); frozenPeer.Close() })
+	go n.Send(frozen, "b1", pub(1))
+	time.Sleep(50 * time.Millisecond) // let that send block
+
+	c0, ch := pipe(t)
+	go n.Send(c0, "b2", pub(2))
+	recv(t, ch, time.Second)
+}
