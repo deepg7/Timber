@@ -30,8 +30,10 @@ type Rule struct {
 	Dup    float64       // probability a message is delivered twice [0,1]
 }
 
-// ruleJSON is the on-disk form of a Rule; durations are strings like "5ms".
-type ruleJSON struct {
+// RuleJSON is the on-disk form of a Rule, as one value in the rules file's
+// link map; durations are strings like "5ms". The harness writes files of
+// these.
+type RuleJSON struct {
 	Block  bool    `json:"block"`
 	Drop   float64 `json:"drop"`
 	Delay  string  `json:"delay"`
@@ -134,7 +136,7 @@ func (n *Net) reload() {
 	if err != nil {
 		return // stat/read race; retry on the next tick
 	}
-	var file map[string]ruleJSON
+	var file map[string]RuleJSON
 	if err := json.Unmarshal(data, &file); err != nil {
 		return
 	}
