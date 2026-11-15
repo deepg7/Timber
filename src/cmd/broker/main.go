@@ -20,6 +20,8 @@ func main() {
 	leader := flag.Int("leader", -1, "index of the leader (fixed in Sprint 1)")
 	data := flag.String("data", "", "data directory for this broker's log")
 	pollTimeout := flag.Duration("poll-timeout", 30*time.Second, "how long a read with nothing new waits before an empty batch")
+	faults := flag.String("faults", "", "fault-rules JSON file for broker-to-broker sends; empty means no faults")
+	seed := flag.Int64("seed", 1, "seed for the fault rules' random draws")
 	flag.Parse()
 
 	addrs := strings.Split(*peers, ",")
@@ -28,7 +30,7 @@ func main() {
 		os.Exit(2)
 	}
 
-	b, err := broker.New(*id, *leader, addrs, *data, *pollTimeout)
+	b, err := broker.New(*id, *leader, addrs, *data, *pollTimeout, *faults, *seed)
 	if err != nil {
 		log.Fatal(err)
 	}

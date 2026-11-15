@@ -46,7 +46,7 @@ func (c *cluster) start(i int) {
 	if c.b[i] != nil {
 		return
 	}
-	b, err := New(i, 0, c.peers, c.dirs[i], time.Second)
+	b, err := New(i, 0, c.peers, c.dirs[i], time.Second, "", 0)
 	if err != nil {
 		c.t.Fatal(err)
 	}

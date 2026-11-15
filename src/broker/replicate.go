@@ -98,7 +98,7 @@ func (b *Broker) replicateConn(i int, conn net.Conn) error {
 	for {
 		recs := b.recordsSince(acked)
 		if len(recs) > 0 {
-			if err := timber.WriteMessage(conn, &timber.Append{Epoch: epoch, Records: recs}); err != nil {
+			if err := b.send(conn, fmt.Sprintf("b%d", i), &timber.Append{Epoch: epoch, Records: recs}); err != nil {
 				return err
 			}
 			select {
@@ -131,7 +131,7 @@ func (b *Broker) replicateConn(i int, conn net.Conn) error {
 		case <-commitCh:
 		case <-ticker.C:
 		}
-		if err := timber.WriteMessage(conn, &timber.Commit{Epoch: epoch, UpTo: b.commitNow()}); err != nil {
+		if err := b.send(conn, fmt.Sprintf("b%d", i), &timber.Commit{Epoch: epoch, UpTo: b.commitNow()}); err != nil {
 			return err
 		}
 	}

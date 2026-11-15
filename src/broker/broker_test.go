@@ -17,7 +17,7 @@ func startLeader(t *testing.T, pollTimeout time.Duration) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := New(0, 0, []string{ln.Addr().String()}, t.TempDir(), pollTimeout)
+	b, err := New(0, 0, []string{ln.Addr().String()}, t.TempDir(), pollTimeout, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestNotLeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	follower, err := New(1, 0, []string{leaderAddr, ln.Addr().String()}, t.TempDir(), time.Second)
+	follower, err := New(1, 0, []string{leaderAddr, ln.Addr().String()}, t.TempDir(), time.Second, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

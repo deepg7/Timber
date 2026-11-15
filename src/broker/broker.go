@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"p3/faultnet"
 	"p3/storage"
 	"p3/timber"
 )
@@ -59,11 +60,19 @@ type Broker struct {
 	appendedCh chan struct{}
 
 	quit chan struct{} // closed by Close, stops the leader's replicators
+
+	// faults, when set, applies the per-link rules of its file to the
+	// leader's broker-to-broker sends. shortcut: follower AppendAcks skip
+	// faultnet — leader-direction faults already exercise every recovery
+	// path; add ack-direction rules if a test needs them.
+	faults *faultnet.Net
 }
 
 // New opens the broker's log in data and prepares it to serve clients.
 // peers[leader] is the fixed Sprint 1 leader; this broker is peers[id].
-func New(id, leader int, peers []string, data string, pollTimeout time.Duration) (*Broker, error) {
+// A non-empty faults names a fault-rules file (reloaded as it changes,
+// seeded with seed); an empty one means no faults.
+func New(id, leader int, peers []string, data string, pollTimeout time.Duration, faultsFile string, seed int64) (*Broker, error) {
 	log, err := storage.Open(data)
 	if err != nil {
 		return nil, err
@@ -81,10 +90,13 @@ func New(id, leader int, peers []string, data string, pollTimeout time.Duration)
 		appendedCh:  make(chan struct{}),
 		quit:        make(chan struct{}),
 	}
+	if faultsFile != "" {
+		b.faults = faultnet.New(fmt.Sprintf("b%d", id), faultsFile, seed)
+	}
 	if id == leader {
 		for i := range peers {
 			if i != leader {
-				go b.replicate(i) // keeps follower i current; PR 7
+				go b.replicate(i) // keeps follower i current
 			}
 		}
 	}
@@ -95,7 +107,19 @@ func New(id, leader int, peers []string, data string, pollTimeout time.Duration)
 // Sprint 1 brokers are stopped by killing the process.
 func (b *Broker) Close() error {
 	close(b.quit)
+	if b.faults != nil {
+		b.faults.Close()
+	}
 	return b.log.Close()
+}
+
+// send writes one message on a broker-to-broker connection, applying the
+// fault rules for the link when the broker has a rules file.
+func (b *Broker) send(conn net.Conn, to string, msg timber.Message) error {
+	if b.faults == nil {
+		return timber.WriteMessage(conn, msg)
+	}
+	return b.faults.Send(conn, to, msg)
 }
 
 // Serve accepts connections until l closes. Each connection runs in its
