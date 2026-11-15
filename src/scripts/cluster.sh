@@ -10,7 +10,8 @@
 # Broker i listens on 127.0.0.1:(7000+i) and keeps its log in
 # $TIMBER_ROOT/b<i> (default /tmp/timber/b<i>). Broker 0 is the leader.
 # The binaries end up in $TIMBER_ROOT/bin, so $TIMBER_ROOT/bin/timber is
-# the CLI.
+# the CLI. Brokers apply the fault rules in $TIMBER_ROOT/rules.json once it
+# exists (see faultnet/rules.example.json).
 set -euo pipefail
 shopt -s nullglob
 
@@ -32,12 +33,12 @@ peers() {
 	echo "$list"
 }
 
-# launch starts broker $1 in the background. Its output goes to
-# $root/b$1.out, and its PID to $root/b$1.pid.
+# launch starts broker $1 in the background. Its output is added to
+# $root/b$1.out, and its PID goes to $root/b$1.pid.
 launch() {
 	mkdir -p "$root/b$1"
 	"$root/bin/broker" -id "$1" -peers "$(peers)" -leader 0 -data "$root/b$1" \
-		>"$root/b$1.out" 2>&1 &
+		-faults "$root/rules.json" >>"$root/b$1.out" 2>&1 &
 	echo $! >"$root/b$1.pid"
 }
 
@@ -67,7 +68,7 @@ start)
 	stop_all
 	rm -rf "$root"
 	mkdir -p "$root/bin"
-	(cd "$src" && go build -o "$root/bin/" ./cmd/broker ./cmd/timber)
+	(cd "$src" && go build -o "$root/bin/" ./cmd/...)
 	echo "$n" >"$root/n"
 	for ((i = 0; i < n; i++)); do launch "$i"; done
 	echo "started $n brokers: $(peers)"

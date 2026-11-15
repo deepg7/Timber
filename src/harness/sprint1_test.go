@@ -24,6 +24,68 @@ func sizes() []int {
 	return []int{3, 5}
 }
 
+// brief returns d, or at most 1 s with -short, so faults stay short in CI.
+func brief(d time.Duration) time.Duration {
+	if testing.Short() {
+		return min(d, time.Second)
+	}
+	return d
+}
+
+// ackedBetween counts the publishes acknowledged between from and to.
+// checkRun only asks for some acknowledgement in the whole run, which the
+// publishes before a fault already give.
+func ackedBetween(events []history.Event, from, to time.Time) int {
+	n := 0
+	for _, e := range events {
+		if e.Op == history.Publish && e.Phase == history.OK && e.Time.After(from) && e.Time.Before(to) {
+			n++
+		}
+	}
+	return n
+}
+
+// followers returns k different followers (brokers 1 to n-1), drawn from
+// the seed.
+func (h *Harness) followers(k int) []int {
+	picked := h.rng.Perm(h.n - 1)[:k]
+	for i := range picked {
+		picked[i]++
+	}
+	return picked
+}
+
+// testFault runs a test whose fault the majority must ride out. For each
+// cluster size it runs the workload, applies fault, keeps it in place for
+// as long as fault says, and heals it. Publishes must keep being
+// acknowledged while the fault lasts, and the run must pass checkRun.
+func testFault(t *testing.T, seed int64, fault func(h *Harness) (keep time.Duration, heal func())) {
+	for _, n := range sizes() {
+		t.Run(fmt.Sprintf("%d brokers", n), func(t *testing.T) {
+			h := Start(t, n, seed+int64(n))
+			stop := h.StartWorkload()
+			time.Sleep(500 * time.Millisecond)
+
+			keep, heal := fault(h)
+			// Messages already on their way when the fault started can still
+			// commit publishes, so the window that must see acks starts a
+			// little later.
+			time.Sleep(200 * time.Millisecond)
+			from := time.Now()
+			time.Sleep(brief(keep))
+			to := time.Now()
+			heal()
+			time.Sleep(time.Second)
+
+			events := stop()
+			if ackedBetween(events, from, to) == 0 {
+				t.Error("no publish was acknowledged while the fault lasted")
+			}
+			checkRun(t, events, h.FinalLogs(10*time.Second))
+		})
+	}
+}
+
 // checkRun fails the test if the run broke S1, S2 or S4, or if a broker's
 // final log differs from the leader's. It also checks the workload itself:
 // every operation finished, and something was acknowledged and read, since

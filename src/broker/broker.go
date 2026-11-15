@@ -24,11 +24,6 @@ import (
 	"p3/timber"
 )
 
-// maxRecordSize is the largest record a broker accepts (1 MiB, per the
-// proposal). A publish over it, or with an empty topic, is refused by
-// closing the connection; the client library rejects both before sending.
-const maxRecordSize = 1 << 20
-
 // defaultMaxRecords caps a read batch when the request does not say.
 const defaultMaxRecords = 100
 
@@ -180,13 +175,16 @@ func (b *Broker) handle(msg timber.Message) (timber.Message, error) {
 	}
 }
 
-// publish stores one record and acknowledges it once committed.
+// publish stores one record and acknowledges it once committed. A publish
+// with an empty topic, or with more than timber.MaxRecordSize bytes of
+// data, is refused by closing the connection; the client library rejects
+// both before sending.
 func (b *Broker) publish(m *timber.Publish) (timber.Message, error) {
 	if m.Topic == "" {
 		return nil, fmt.Errorf("broker: empty topic")
 	}
-	if len(m.Data) > maxRecordSize {
-		return nil, fmt.Errorf("broker: record of %d bytes exceeds the %d-byte limit", len(m.Data), maxRecordSize)
+	if len(m.Data) > timber.MaxRecordSize {
+		return nil, fmt.Errorf("broker: record of %d bytes exceeds the %d-byte limit", len(m.Data), timber.MaxRecordSize)
 	}
 
 	b.mu.Lock()

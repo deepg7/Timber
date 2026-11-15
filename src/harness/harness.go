@@ -128,9 +128,15 @@ func Start(t *testing.T, n int, seed int64) *Harness {
 // start runs broker i as a process, logging its output to the run dir.
 func (h *Harness) start(i int, rulesPath string) {
 	h.t.Helper()
-	logFile, err := os.Create(filepath.Join(h.dir, "logs", fmt.Sprintf("b%d.log", i)))
+	// Append, so a restarted broker's log keeps what it printed before the
+	// crash.
+	logFile, err := os.OpenFile(filepath.Join(h.dir, "logs", fmt.Sprintf("b%d.log", i)),
+		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		h.t.Fatal(err)
+	}
+	if h.logF[i] != nil {
+		h.logF[i].Close() // the previous run's process is gone
 	}
 	h.logF[i] = logFile
 
