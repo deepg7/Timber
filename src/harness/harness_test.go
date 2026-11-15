@@ -9,7 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"path/filepath"
+
 	"p3/client"
+	"p3/faultnet"
+	"p3/storage"
 	"p3/timber"
 )
 
@@ -120,5 +124,52 @@ func TestTearTail(t *testing.T) {
 		if !reflect.DeepEqual(logs[0], logs[1+i]) {
 			t.Fatalf("broker %d's log differs from the leader's after a torn tail", 1+i)
 		}
+	}
+}
+
+// TestBlockedLinkCatchUp proves the -faults plumbing end to end: a rule
+// blocking b0->b1 starves follower 1 while the leader and follower 2 keep
+// committing, and after Heal the blocked follower catches up to an
+// identical log.
+func TestBlockedLinkCatchUp(t *testing.T) {
+	if testing.Short() {
+		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
+	}
+	h := Start(t, 3, 4)
+	c := publisher(h)
+	publish(t, c, "orders", "first")
+
+	h.SetLink(0, 1, faultnet.RuleJSON{Block: true})
+	// Brokers reread the rules file every 100 ms; wait past that so the
+	// block is in force before the publishes, or they race the reload.
+	time.Sleep(250 * time.Millisecond)
+	publish(t, c, "orders", "second")
+	publish(t, c, "orders", "third")
+
+	// The leader and follower 2 hold all three; follower 1 is starved.
+	l0, err := storage.ReadAll(filepath.Join(h.dir, "data", "b0"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if len(l0) != 3 {
+		t.Fatalf("leader log has %d records, want 3", len(l0))
+	}
+	l1, err := storage.ReadAll(filepath.Join(h.dir, "data", "b1"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if len(l1) >= 3 {
+		t.Fatalf("blocked follower 1 has %d records, want fewer than 3", len(l1))
+	}
+
+	h.Heal()
+	logs := h.FinalLogs(5 * time.Second)
+	for i := range logs[1:] {
+		if !reflect.DeepEqual(logs[0], logs[1+i]) {
+			t.Fatalf("broker %d's log differs from the leader's after healing", 1+i)
+		}
+	}
+	if len(logs[1]) != 3 {
+		t.Fatalf("follower 1 caught up to %d records, want 3", len(logs[1]))
 	}
 }
