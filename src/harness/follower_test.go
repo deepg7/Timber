@@ -61,9 +61,16 @@ func TestMinorityCut(t *testing.T) {
 // duplicated. Jitter would also reorder messages sent at the same time,
 // but each link has one sender that sends one message at a time, so
 // within a connection nothing is reordered.
+//
+// Each lost message stalls that follower for about 600 ms: the leader
+// waits 500 ms for the ack, then reconnects and resends. At 10% loss both
+// followers were often stalled at once, for up to half a second, and on a
+// slow CI runner for the whole 1 s window, which the test can't tell apart
+// from a cluster that stopped committing. At 2% a follower still loses
+// messages, but the two are almost never stalled together.
 func TestMessyLinks(t *testing.T) {
 	testFault(t, 700, func(h *Harness) (time.Duration, func()) {
-		messy := faultnet.RuleJSON{Drop: 0.1, Delay: "2ms", Jitter: "10ms", Dup: 0.1}
+		messy := faultnet.RuleJSON{Drop: 0.02, Delay: "2ms", Jitter: "10ms", Dup: 0.1}
 		for f := 1; f < h.n; f++ {
 			h.SetLink(0, f, messy)
 			h.SetLink(f, 0, messy)
