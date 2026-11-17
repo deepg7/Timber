@@ -32,6 +32,10 @@ N/A
 - *Did you make any changes to your specification from your proposal? If so, why?*
 - *How do you plan on implementing the remaining parts of your core component?*
 
+Timber runs as 3 or 5 broker processes with a fixed leader for Sprint 1. The leader numbers each record, writes it to disk, then pushes it to the followers. No follower ever holds a record the leader lacks and no log repair is needed yet (planned for sprint 2). Each follower stores what it receives and replies with how many records it holds. This reply drives both normal replication and catch-up after a restart. The leader always sends a follower everything after the count it last reported. A follower that restarts reports a smaller count, and the leader resends the missing records in batches until the follower is caught up. A publish is acknowledged and becomes readable once a majority of brokers hold it. If a crash leaves a record half-written on disk, the broker detects it on restart through the record's checksum and drops it. Each connection carries one request at a time, which keeps the protocol simple, and read replies are capped in size so they always fit in one message. The client follows redirects to the leader broker, moves on when a broker stops answering, and keeps a retried publish's record ID so duplicates can be identified.
+
+The specification is unchanged. Sprint 1 has two scope limits. If the fixed leader crashes, writes stop until it restarts. Current fault testing covers only links between brokers. Sprint 2 adds the controller, which detects a failed leader, starts a new epoch saved to disk, and appoints the most up-to-date broker as the new leader. Brokers ignore messages from older epochs, so a replaced leader can no longer commit records. Followers then delete records that differ from the new leader's log and copy what they lack.
+
 ## 3. Correctness testing (Goal 2)
 
 *In 1-2 paragraphs, explain the progress of your correctness testing. How have you begun to implement correctness tests, and how have you verified that your tests capture relevant aspects of your specification?*
