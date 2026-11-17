@@ -246,7 +246,7 @@ func TestRejectsBadPublish(t *testing.T) {
 		}
 	}
 	reject("empty topic", &timber.Publish{Data: []byte("a")})
-	reject("oversized record", &timber.Publish{Topic: "orders", Data: bytes.Repeat([]byte("x"), maxRecordSize+1)})
+	reject("oversized record", &timber.Publish{Topic: "orders", Data: bytes.Repeat([]byte("x"), timber.MaxRecordSize+1)})
 
 	if ack := publish(t, addr, "orders", "a"); ack.GlobalPos != 0 {
 		t.Fatalf("good publish acked @%d, want @0: a rejected publish consumed a position", ack.GlobalPos)
@@ -259,7 +259,7 @@ func TestRejectsBadPublish(t *testing.T) {
 func TestLargeRecordsSpanBatches(t *testing.T) {
 	addr := startLeader(t, time.Second)
 	const n = 12 // 12 MiB of data is over the 16 MiB message limit as base64
-	big := string(bytes.Repeat([]byte("x"), maxRecordSize))
+	big := string(bytes.Repeat([]byte("x"), timber.MaxRecordSize))
 	for range n {
 		publish(t, addr, "big", big)
 	}
@@ -267,8 +267,8 @@ func TestLargeRecordsSpanBatches(t *testing.T) {
 	var next uint64
 	for next < n {
 		recs := read(t, addr, map[string]uint64{"big": next}, 0)
-		if len(recs) == 0 || len(recs) > maxBatchBytes/maxRecordSize {
-			t.Fatalf("read from big#%d returned %d records, want 1 to %d", next, len(recs), maxBatchBytes/maxRecordSize)
+		if len(recs) == 0 || len(recs) > maxBatchBytes/timber.MaxRecordSize {
+			t.Fatalf("read from big#%d returned %d records, want 1 to %d", next, len(recs), maxBatchBytes/timber.MaxRecordSize)
 		}
 		for _, r := range recs {
 			if r.TopicNum != next {
