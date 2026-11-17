@@ -1,8 +1,10 @@
 package harness
 
-// The Sprint 1 fault tests. Each one runs the workload against a real
-// cluster, injects its fault and heals it, then checks the run against S1,
-// S2 and S4 and checks that every broker ends with the same log.
+// What the Sprint 1 fault tests share: the cluster sizes they run with and
+// checkRun, which checks a run against S1, S2 and S4 and checks that every
+// broker ends with the same log. TestNoFaults is the baseline, with the
+// workload on a healthy cluster. A fault test does the same, but injects its
+// fault while the workload runs and heals it before the check.
 
 import (
 	"fmt"

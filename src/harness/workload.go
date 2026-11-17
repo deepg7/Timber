@@ -6,7 +6,6 @@ import (
 	"math/rand"
 	"path/filepath"
 	"sync"
-	"time"
 
 	"p3/client"
 	"p3/history"
@@ -67,17 +66,6 @@ func (h *Harness) StartWorkload() (stop func() []history.Event) {
 		}
 		return events
 	}
-}
-
-// newClient returns a client for the cluster, closed when the test ends.
-func (h *Harness) newClient() *client.Client {
-	h.t.Helper()
-	c, err := client.New(h.peers, client.Options{PollTimeout: pollTimeout, Deadline: 5 * time.Second})
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	h.t.Cleanup(func() { c.Close() })
-	return c
 }
 
 // publishLoop publishes "<publisherID>-<seq>" to random topics, one record

@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"p3/client"
 	"p3/faultnet"
 	"p3/storage"
 	"p3/timber"
@@ -178,6 +179,24 @@ func (h *Harness) waitDial(i int, addr string, within time.Duration) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	h.t.Fatalf("broker %d at %s did not accept connections within %v", i, addr, within)
+}
+
+// newClient returns a client for the cluster, closed when the test ends.
+// Each attempt waits up to 2 s for its publish to commit before the client
+// sends it again: a publish sent again can be stored twice, and some tests
+// count records exactly.
+func (h *Harness) newClient() *client.Client {
+	h.t.Helper()
+	c, err := client.New(h.peers, client.Options{
+		RequestTimeout: 2 * time.Second,
+		PollTimeout:    pollTimeout,
+		Deadline:       5 * time.Second,
+	})
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(func() { c.Close() })
+	return c
 }
 
 // Kill crashes broker i: SIGKILL, no cleanup, like a power cut.
