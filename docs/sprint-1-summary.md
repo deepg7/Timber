@@ -96,7 +96,15 @@ Not started. It will be the online shop from the proposal and we'll start workin
 
 | **Goal** | **Owner** |
 |---|---|
+| Controller and leader replacement, with clients reaching the new leader | Noor |
+| Checker for S3, S5, S6, S7 and L1 | Noor |
+| Repair of a rejoining broker's copy | Deep |
+| Remaining failure scenarios, passing with 3 and 5 brokers | Deep |
+| B1 benchmark with leader replacement and more injected faults | Deep |
+| Demo started and able to show a crash | Noor |
 
 ## 8. Risks and questions for course staff
 
 *What could stop you from meeting your goals? Is there anything you would like our feedback on?*
+
+We have no major concerns. The main risk is the Sprint 2 schedule, since leader replacement and repair are the trickiest parts of the project. If time runs short, we will prioritize leader replacement and the checker and keep the demo application small. We have no questions at this time.
