@@ -17,21 +17,6 @@ import (
 	"p3/timber"
 )
 
-// publisher returns a client pointed at the cluster's brokers.
-func publisher(h *Harness) *client.Client {
-	h.t.Helper()
-	c, err := client.New(h.peers, client.Options{
-		RequestTimeout: 2 * time.Second,
-		PollTimeout:    pollTimeout,
-		Deadline:       5 * time.Second,
-	})
-	if err != nil {
-		h.t.Fatal(err)
-	}
-	h.t.Cleanup(func() { c.Close() })
-	return c
-}
-
 func publish(t *testing.T, c *client.Client, topic, data string) timber.PublishAck {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -49,7 +34,7 @@ func publish(t *testing.T, c *client.Client, topic, data string) timber.PublishA
 // converge to identical copies. This is the -short smoke test.
 func TestKillRestart(t *testing.T) {
 	h := Start(t, 3, 1)
-	c := publisher(h)
+	c := h.newClient()
 
 	publish(t, c, "orders", "before")
 	h.Kill(1)
@@ -79,7 +64,7 @@ func TestFreezeThaw(t *testing.T) {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
 	h := Start(t, 3, 2)
-	c := publisher(h)
+	c := h.newClient()
 
 	h.Freeze(0)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -107,7 +92,7 @@ func TestTearTail(t *testing.T) {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
 	h := Start(t, 3, 3)
-	c := publisher(h)
+	c := h.newClient()
 	for k := range 5 {
 		publish(t, c, "orders", fmt.Sprintf("rec-%d", k))
 	}
@@ -136,7 +121,7 @@ func TestBlockedLinkCatchUp(t *testing.T) {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
 	h := Start(t, 3, 4)
-	c := publisher(h)
+	c := h.newClient()
 	publish(t, c, "orders", "first")
 
 	h.SetLink(0, 1, faultnet.RuleJSON{Block: true})

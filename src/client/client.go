@@ -90,7 +90,9 @@ func (c *Client) ID() string { return c.id }
 
 // Publish stores data as the next record in topic and returns where it was
 // stored, once the record is committed. The topic is created by its first
-// publish.
+// publish. Each Publish that passes the input checks takes the Client's
+// next Seq, starting at 0, so a caller publishing one record at a time
+// knows the Seq of each record it sends.
 //
 // If no acknowledgement arrives, Publish sends the same record again, to
 // the same or another broker, until Options.Deadline passes. A retried
