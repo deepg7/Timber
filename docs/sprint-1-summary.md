@@ -19,7 +19,7 @@ Use this template for both sprint summaries. For each sprint, commit a single su
 | Client library and CLI: publish, read, replay from any position, save and resume positions | Done |
 | Test tooling: kill, restart, freeze, per-link fault rules, run recordings, checker for S1, S2, S4 | Done |
 | Benchmark metrics chosen and benchmark code started | Done |
-| Automated checks on every pull request | Done|
+| Automated checks on every pull request | Done |
 
 *For any goal not done, say briefly why and what you will do about it.*
 N/A
@@ -32,13 +32,15 @@ N/A
 - *Did you make any changes to your specification from your proposal? If so, why?*
 - *How do you plan on implementing the remaining parts of your core component?*
 
-Timber runs as 3 or 5 broker processes with a fixed leader for Sprint 1. The leader numbers each record, writes it to disk, then pushes it to the followers. No follower ever holds a record the leader lacks and no log repair is needed yet (planned for sprint 2). Each follower stores what it receives and replies with how many records it holds. This reply drives both normal replication and catch-up after a restart. The leader always sends a follower everything after the count it last reported. A follower that restarts reports a smaller count, and the leader resends the missing records in batches until the follower is caught up. A publish is acknowledged and becomes readable once a majority of brokers hold it. If a crash leaves a record half-written on disk, the broker detects it on restart through the record's checksum and drops it. Each connection carries one request at a time, which keeps the protocol simple, and read replies are capped in size so they always fit in one message. The client follows redirects to the leader broker, moves on when a broker stops answering, and keeps a retried publish's record ID so duplicates can be identified.
+Timber runs as 3 or 5 broker processes with a fixed leader for Sprint 1. The leader numbers each record, writes it to disk, then pushes it to the followers. No follower ever holds a record the leader lacks and no log repair is needed yet (planned for sprint 2). Each follower stores what it receives and replies with how many records it holds. This reply drives both normal replication and catch-up after a restart. The leader always sends a follower everything after the count it last reported. A follower that restarts reports a smaller count, and the leader resends the missing records in batches until the follower is caught up. A publish is acknowledged and becomes readable once a majority of brokers hold it. If a crash leaves a record half-written on disk, the broker detects it on restart through the record's checksum and drops it. The client follows redirects to the leader broker, moves on when a broker stops answering, and keeps a retried publish's record ID so duplicates can be identified.
 
-The specification is unchanged. Sprint 1 has two scope limits. If the fixed leader crashes, writes stop until it restarts. Current fault testing covers only links between brokers. Sprint 2 adds the controller, which detects a failed leader, starts a new epoch saved to disk, and appoints the most up-to-date broker as the new leader. Brokers ignore messages from older epochs, so a replaced leader can no longer commit records. Followers then delete records that differ from the new leader's log and copy what they lack.
+The specification is unchanged. Sprint 1 has two scope limits. If the fixed leader crashes, writes stop until it restarts. Current fault testing covers only links between brokers. Sprint 2 adds the controller, which detects a failed leader, starts a new epoch saved to disk, and appoints the most up-to-date broker as the new leader. Brokers ignore messages from older epochs. A replaced leader can no longer commit records. Followers then delete records that differ from the new leader's log and copy what they lack.
 
 ## 3. Correctness testing (Goal 2)
 
 *In 1-2 paragraphs, explain the progress of your correctness testing. How have you begun to implement correctness tests, and how have you verified that your tests capture relevant aspects of your specification?*
+
+Each test uses one harness, which runs inside the test and starts every broker as its own process on the same machine. The harness controls the whole cluster. It can kill, restart, pause, and resume any broker. It can also change the fault rules all brokers use, this allows modification of drop, delay, reorder or duplicate messages rates at runtime. The test's publishers and readers also run inside the test as clients of the cluster and record every operation. Each test's random choices come from a fixed seed. A failing run can be repeated with the same faults. After the run is complete, the checker tests the recording and every broker's log against S1, S2 and S4 properties, and requires identical logs. Seven tests use this approach, one with no faults and one each for the following types of faults: torn write, every broker crashing, minority of followers crashing, frozen follower, cut-off minority, and lossy links. Each test runs with 3 and 5 brokers.
 
 ## 4. Performance evaluation (Goal 2)
 
