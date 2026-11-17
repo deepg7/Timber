@@ -46,6 +46,35 @@ Each test uses one harness, which runs inside the test and starts every broker a
 
 *Which metrics do you measure, and which parameters do you vary (for example load, cluster size, or fault rate)? What is the status of your benchmark code? For Sprint 2, include preliminary results as a small table or graph. Also tell us how to run the benchmarks.*
 
+To run the benchmark, run `scripts/bench.sh [duration per run]`, for example `scripts/bench.sh 10s`. Default run is 30s per variation.
+
+**We measure the following metrics:**
+
+- Records published (commited) per second
+- Throughput in MB/s
+- p50 publish latency (ms) measured from the client
+- p90 publish latency (ms) measured from the client
+- Number of errors encountered during the run
+
+**We vary the following parameters:**
+
+- Number of brokers in the cluster (1, 3, 5)
+- Size of individual records in the run (100 B, 1 KB, 10 KB)
+
+**For a 30 second duration per run, the data is shown in the table below:**
+
+| **Brokers** | **Record size** | **rec/s** |**MB/s** | **p50 (ms)** | **p99 (ms)** | **Errors** |
+|---|---|---:|---:|---:|---:|---:|
+| 1 | 100 B | 253.1 | 0.025 | 15.97 | 17.97 | 0 |
+| 1 | 1 KB | 251.2 | 0.257 | 15.98 | 19.68 | 0 |
+| 1 | 10 KB | 250.8 | 2.568 | 15.98 | 19.33 | 0 |
+| 3 | 100 B | 151.3 | 0.015 | 26.45 | 37.85 | 0 |
+| 3 | 1 KB | 147.8 | 0.151 | 26.24 | 38.90 | 0 |
+| 3 | 10 KB | 146.4 | 1.499 | 26.33 | 39.78 | 0 |
+| 5 | 100 B | 117.0 | 0.012 | 33.23 | 49.65 | 0 |
+| 5 | 1 KB | 115.3 | 0.118 | 33.44 | 49.85 | 0 |
+| 5 | 10 KB | 116.1 | 1.189 | 33.57 | 50.93 | 0 |
+
 ## 5. Demonstration application (Goal 3)
 
 *What is its status? Which features of your component will it show, and how will it show fault tolerance during your presentation? It is fine if this has not started at Sprint 1.*
