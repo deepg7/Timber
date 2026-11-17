@@ -48,12 +48,16 @@ The specification is unchanged. Sprint 1 has two scope limits. If the fixed lead
 
 *What is its status? Which features of your component will it show, and how will it show fault tolerance during your presentation? It is fine if this has not started at Sprint 1.*
 
+Not started. It will be the online shop from the proposal and we'll start working on it in Sprint 2.
+
 ## 6. Who did what
 
 *Summarize each partner's main contributions this sprint.*
 
 | **Partner** | **Main contributions this sprint** |
 |---|---|
+| Noor | CI, durable storage and crash recovery, checker, client library and CLI, workload and the Sprint 1 fault tests, benchmarks |
+| Deep | Wire protocol, message layer with fault rules, broker publish and read, replication and catch-up, process harness |
 
 ## 7. Goals for the next sprint
 
