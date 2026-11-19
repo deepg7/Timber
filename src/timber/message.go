@@ -13,8 +13,13 @@ const MaxRecordSize = 1 << 20
 // (S1, S3): its identity across topics is GlobalPos and within its topic is
 // (Topic, TopicNum). A retried publish carries the same (PublisherID, Seq)
 // as the original, so duplicates are detectable (S6).
+//
+// Epoch is the epoch of the leader that stored the record. Each epoch has
+// one leader, and a leader only appends, so (GlobalPos, Epoch) names
+// exactly one record.
 type Record struct {
 	GlobalPos   uint64
+	Epoch       uint64
 	Topic       string
 	TopicNum    uint64
 	Data        []byte
@@ -43,19 +48,27 @@ type PublishAck struct {
 	GlobalPos uint64
 }
 
-// Append replicates records from the leader to a follower.
+// Append replicates records from the leader to a follower. PrevEpoch is
+// the epoch of the record just before the batch (0 when the batch starts
+// the log), so the follower can check that its log lines up with the
+// leader's before storing anything.
 type Append struct {
-	Epoch   uint64
-	Records []Record // Records[i].GlobalPos == Records[0].GlobalPos + i
+	Epoch     uint64
+	PrevEpoch uint64
+	Records   []Record // Records[i].GlobalPos == Records[0].GlobalPos + i
 }
 
-// AppendAck tells the leader how many records this follower has stored.
-// UpTo is exclusive: records 0..UpTo-1 are on disk, so 0 also covers the
-// empty log. The follower always reports its full count, which is how a
-// restarted or wiped follower tells the leader where to resume.
+// AppendAck answers an Append. UpTo is exclusive, so 0 also covers the
+// empty log. With Match, the follower checked the batch against its log
+// and holds records 0..UpTo-1 as the leader has them. Without it, the
+// batch did not line up and UpTo is where the leader should resend from.
+// Epoch is the follower's own epoch, so a leader from an older epoch
+// learns it was replaced. Sprint 1 followers leave Match unset and always
+// report their full count.
 type AppendAck struct {
 	Epoch uint64
 	UpTo  uint64
+	Match bool
 }
 
 // Commit tells a follower that records 0..UpTo-1 are committed (UpTo is
@@ -88,6 +101,29 @@ type NotLeader struct {
 	LeaderAddr string
 }
 
+// NoLeader is the Leader value while no leader is known or appointed.
+const NoLeader = -1
+
+// Heartbeat is sent by the controller to every broker at a fixed interval.
+// It names the current epoch and its leader by broker ID, or NoLeader
+// while the controller is choosing one. A broker saves a newer epoch to
+// disk before acting on it.
+type Heartbeat struct {
+	Epoch  uint64
+	Leader int
+}
+
+// Status is a broker's reply to every Heartbeat. Epoch and Leader are the
+// broker's own view. Len and LastEpoch (the epoch of its last record, 0
+// for an empty log) are what the controller compares to choose a new
+// leader.
+type Status struct {
+	Epoch     uint64
+	Leader    int
+	Len       uint64
+	LastEpoch uint64
+}
+
 func (*Publish) isMessage()    {}
 func (*PublishAck) isMessage() {}
 func (*Append) isMessage()     {}
@@ -96,6 +132,8 @@ func (*Commit) isMessage()     {}
 func (*Read) isMessage()       {}
 func (*ReadBatch) isMessage()  {}
 func (*NotLeader) isMessage()  {}
+func (*Heartbeat) isMessage()  {}
+func (*Status) isMessage()     {}
 
 const (
 	typePublish    = "publish"
@@ -106,6 +144,8 @@ const (
 	typeRead       = "read"
 	typeReadBatch  = "read_batch"
 	typeNotLeader  = "not_leader"
+	typeHeartbeat  = "heartbeat"
+	typeStatus     = "status"
 )
 
 func typeName(msg Message) string {
@@ -126,6 +166,10 @@ func typeName(msg Message) string {
 		return typeReadBatch
 	case *NotLeader:
 		return typeNotLeader
+	case *Heartbeat:
+		return typeHeartbeat
+	case *Status:
+		return typeStatus
 	default:
 		panic("timber: unregistered message type") // unreachable: Message is sealed
 	}
@@ -140,11 +184,24 @@ var messageByName = map[string]func() Message{
 	typeRead:       func() Message { return &Read{} },
 	typeReadBatch:  func() Message { return &ReadBatch{} },
 	typeNotLeader:  func() Message { return &NotLeader{} },
+	typeHeartbeat:  func() Message { return &Heartbeat{} },
+	typeStatus:     func() Message { return &Status{} },
 }
 
-// Envelope is the on-wire form of a message: a type tag plus the
-// JSON-encoded struct.
+// Header is what the envelope carries next to the message. ID numbers a
+// request on its connection, and a reply carries the ID of its request,
+// so a duplicated request or a stale reply can be recognized. From names
+// the sender as the fault rules do ("b0", "c", or a client's name). The
+// zero Header sets neither.
+type Header struct {
+	ID   uint64 `json:"id,omitempty"`
+	From string `json:"from,omitempty"`
+}
+
+// Envelope is the on-wire form of a message: a type tag, the header, and
+// the JSON-encoded struct.
 type Envelope struct {
-	Type string          `json:"type"`
-	Msg  json.RawMessage `json:"msg"`
+	Type string `json:"type"`
+	Header
+	Msg json.RawMessage `json:"msg"`
 }
