@@ -2,12 +2,12 @@
 // storage.Log and serves publishers and readers over TCP, one framed
 // timber.Message per request.
 //
-// Sprint 1 has a fixed leader (a flag, epoch always 1). The leader
+// The leader is fixed by a flag and the epoch is always 1. The leader
 // replicates to every follower with one connection each (replicate.go):
 // it sends Appends and Commits, and the commit index is the highest count
 // that a majority of brokers have stored. A publish is acknowledged only
-// once the commit index covers it (S4), so with a majority down, writes
-// stop until they return — by plan, since Sprint 1 replaces no leader.
+// once the commit index covers it, so with a majority down, writes stop
+// until they return, since no broker replaces a failed leader.
 // Followers reply NotLeader to client requests and store what the leader
 // pushes.
 package broker
@@ -64,7 +64,7 @@ type Broker struct {
 }
 
 // New opens the broker's log in data and prepares it to serve clients.
-// peers[leader] is the fixed Sprint 1 leader; this broker is peers[id].
+// peers[leader] is the fixed leader; this broker is peers[id].
 // A non-empty faults names a fault-rules file (reloaded as it changes,
 // seeded with seed); an empty one means no faults.
 func New(id, leader int, peers []string, data string, pollTimeout time.Duration, faultsFile string, seed int64) (*Broker, error) {
@@ -99,7 +99,7 @@ func New(id, leader int, peers []string, data string, pollTimeout time.Duration,
 }
 
 // Close stops the replicators and closes the log. It does not stop Serve;
-// Sprint 1 brokers are stopped by killing the process.
+// brokers are stopped by killing the process.
 func (b *Broker) Close() error {
 	close(b.quit)
 	if b.faults != nil {
@@ -207,7 +207,7 @@ func (b *Broker) publish(m *timber.Publish) (timber.Message, error) {
 	close(b.appendedCh) // wake the replicators: there is something to push
 	b.appendedCh = make(chan struct{})
 
-	// A publish is acknowledged only once committed (S4): the follower
+	// A publish is acknowledged only once committed: the follower
 	// replicators ack stored counts into setCommit, which wakes this wait.
 	pos := rec.GlobalPos
 	for b.commit <= pos {
