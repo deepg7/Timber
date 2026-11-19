@@ -62,10 +62,10 @@ type Harness struct {
 }
 
 // Start builds the broker binary and starts n brokers as processes. Broker
-// 0 is the leader, per Sprint 1. Broker i listens on port base+i, where
-// base comes from TIMBER_PORT_BASE (7000 if unset), so runs that overlap
-// in time can each be given their own ports. It fails the test if any
-// broker does not accept connections within a few seconds.
+// 0 is the fixed leader. Broker i listens on port base+i, where base comes
+// from TIMBER_PORT_BASE (7000 if unset), so runs that overlap in time can
+// each be given their own ports. It fails the test if any broker does not
+// accept connections within a few seconds.
 func Start(t *testing.T, n int, seed int64) *Harness {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "timber-run-")

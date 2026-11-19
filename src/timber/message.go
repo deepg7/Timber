@@ -63,7 +63,7 @@ type Append struct {
 // and holds records 0..UpTo-1 as the leader has them. Without it, the
 // batch did not line up and UpTo is where the leader should resend from.
 // Epoch is the follower's own epoch, so a leader from an older epoch
-// learns it was replaced. Sprint 1 followers leave Match unset and always
+// learns it was replaced. For now followers leave Match unset and always
 // report their full count.
 type AppendAck struct {
 	Epoch uint64
