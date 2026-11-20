@@ -19,8 +19,11 @@ var (
 	o2   = rec("orders", 2, 3, "o2")
 	full = []timber.Record{o0, p0, o1, o2}
 
-	// other is a different record at o1's places.
-	other = rec("orders", 1, 2, "other")
+	// o0Again is a second copy of o0, stored right after it.
+	o0Again = timber.Record{Topic: "orders", TopicNum: 1, GlobalPos: 1, Data: o0.Data, PublisherID: o0.PublisherID, Seq: o0.Seq}
+
+	// other is a different record, from another publisher, at o1's places.
+	other = timber.Record{Topic: "orders", TopicNum: 1, GlobalPos: 2, Data: []byte("other"), PublisherID: "pub-2", Seq: 0}
 )
 
 // published returns the events of a publish acknowledged at r's places.
@@ -30,6 +33,31 @@ func published(proc string, r timber.Record) []history.Event {
 	ok := invoke
 	ok.Phase, ok.TopicNum, ok.GlobalPos = history.OK, r.TopicNum, r.GlobalPos
 	return []history.Event{invoke, ok}
+}
+
+// sent returns Invoke events for recs with no result, as for publishes
+// still waiting when the run ended. Their records may be in the logs
+// without an acknowledgement.
+func sent(recs ...timber.Record) []history.Event {
+	var events []history.Event
+	for _, r := range recs {
+		events = append(events, published("pub", r)[0])
+	}
+	return events
+}
+
+// resent returns the events of a publish acknowledged at r's places that
+// the client sent twice.
+func resent(proc string, r timber.Record) []history.Event {
+	e := published(proc, r)
+	resend := history.Event{Proc: proc, Op: history.Publish, Phase: history.Resend, PublisherID: r.PublisherID, Seq: r.Seq}
+	return []history.Event{e[0], resend, e[1]}
+}
+
+// concurrent interleaves two publishes so both are invoked before either
+// is acknowledged.
+func concurrent(a, b []history.Event) []history.Event {
+	return []history.Event{a[0], b[0], a[1], b[1]}
 }
 
 // read returns the events of one read that starts at from and returns got.
@@ -92,14 +120,15 @@ func TestCheck(t *testing.T) {
 		},
 		{
 			name:   "a broker's log disagrees with a reader",
-			events: read("reader-1", pos{"orders": 1}, o1),
+			events: run(sent(o0, p0, other), read("reader-1", pos{"orders": 1}, o1)),
 			logs:   [][]timber.Record{{o0, p0, other}},
 			want:   "agreement",
 		},
 		{
-			name: "brokers' logs disagree",
-			logs: [][]timber.Record{full, {o0, p0, other, o2}},
-			want: "agreement",
+			name:   "brokers' logs disagree",
+			events: sent(o0, p0, o1, o2, other),
+			logs:   [][]timber.Record{full, {o0, p0, other, o2}},
+			want:   "agreement",
 		},
 
 		// Order without gaps.
@@ -138,13 +167,13 @@ func TestCheck(t *testing.T) {
 		// Durability.
 		{
 			name:   "an acknowledged record is missing from one broker",
-			events: run(published("pub-1", o0), published("pub-1", o1)),
+			events: run(sent(full...), published("pub-1", o0), published("pub-1", o1)),
 			logs:   [][]timber.Record{full, full, {o0, p0}},
 			want:   "durability",
 		},
 		{
 			name:   "a broker holds another record where one was acknowledged",
-			events: published("pub-1", o1),
+			events: run(sent(o0, p0, other), published("pub-1", o1)),
 			logs:   [][]timber.Record{{o0, p0, other}},
 			want:   "durability",
 		},
@@ -155,8 +184,63 @@ func TestCheck(t *testing.T) {
 		},
 		{
 			name:   "two publishes acknowledged at the same place",
-			events: run(published("pub-1", o1), published("pub-2", other)),
+			events: concurrent(published("pub-1", o1), published("pub-2", other)),
 			want:   "durability",
+		},
+
+		// No vanishing records.
+		{
+			name:   "a record read but missing from a broker's final log",
+			events: run(sent(full...), read("reader-1", pos{"orders": 0}, o0, o1)),
+			logs:   [][]timber.Record{full, {o0, p0}},
+			want:   "no vanishing records",
+		},
+
+		// Real-time order.
+		{
+			name:   "a publish started after another was acknowledged sits before it",
+			events: run(published("pub-1", o1), published("pub-1", p0)), // p0 is at @1, o1 at @2
+			want:   "real-time order",
+		},
+		{
+			name: "a publish started after another in its topic has a lower number",
+			events: run(
+				published("pub-1", o1),
+				published("pub-2", rec("orders", 0, 3, "late")), // after o1 globally, but numbered before it
+			),
+			want: "real-time order",
+		},
+		{
+			name:   "concurrent publishes may land in either order",
+			events: concurrent(published("pub-1", o1), published("pub-1", p0)),
+		},
+
+		// No invented records.
+		{
+			name: "a record no client published",
+			logs: [][]timber.Record{{o0}},
+			want: "no invented records",
+		},
+		{
+			name:   "a published record stored with other data",
+			events: sent(rec("orders", 0, 0, "sent data")),
+			logs:   [][]timber.Record{{o0}},
+			want:   "no invented records",
+		},
+		{
+			name:   "a second copy of a record that was never resent",
+			events: published("pub-1", o0),
+			logs:   [][]timber.Record{{o0, o0Again}},
+			want:   "no invented records",
+		},
+		{
+			name:   "a second copy of a resent record",
+			events: resent("pub-1", o0),
+			logs:   [][]timber.Record{{o0, o0Again}},
+		},
+		{
+			name: "a new leader's epoch record is not a client's",
+			logs: [][]timber.Record{{{Topic: epochTopic, Data: []byte("2"), PublisherID: "broker-1", Seq: 2}}},
 		},
 	}
 

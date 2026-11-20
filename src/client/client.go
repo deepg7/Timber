@@ -41,6 +41,11 @@ type Options struct {
 	// MaxRecords caps how many records one read returns. 0 lets the broker
 	// choose.
 	MaxRecords int
+
+	// OnResend, if set, is called with a record's Seq just before Publish
+	// sends that record again. Each resend may store another copy, so a
+	// test can use this to tell allowed copies from invented ones.
+	OnResend func(seq uint64)
 }
 
 func (o *Options) setDefaults() {
@@ -106,7 +111,11 @@ func (c *Client) Publish(ctx context.Context, topic string, data []byte) (timber
 		return timber.PublishAck{}, fmt.Errorf("client: record of %d bytes is over the %d-byte limit", len(data), timber.MaxRecordSize)
 	}
 	req := &timber.Publish{Topic: topic, Data: data, PublisherID: c.id, Seq: c.seq.Add(1) - 1}
-	resp, err := c.pub.call(ctx, req, c.opts.RequestTimeout)
+	var beforeRetry func()
+	if c.opts.OnResend != nil {
+		beforeRetry = func() { c.opts.OnResend(req.Seq) }
+	}
+	resp, err := c.pub.call(ctx, req, c.opts.RequestTimeout, beforeRetry)
 	if err != nil {
 		return timber.PublishAck{}, err
 	}

@@ -190,13 +190,15 @@ func (h *Harness) waitDial(i int, addr string, within time.Duration) {
 // newClient returns a client for the cluster, closed when the test ends.
 // Each attempt waits up to 2 s for its publish to commit before the client
 // sends it again: a publish sent again can be stored twice, and some tests
-// count records exactly.
-func (h *Harness) newClient() *client.Client {
+// count records exactly. onResend, if not nil, becomes the client's
+// OnResend.
+func (h *Harness) newClient(onResend func(seq uint64)) *client.Client {
 	h.t.Helper()
 	c, err := client.New(h.peers, client.Options{
 		RequestTimeout: 2 * time.Second,
 		PollTimeout:    pollTimeout,
 		Deadline:       5 * time.Second,
+		OnResend:       onResend,
 	})
 	if err != nil {
 		h.t.Fatal(err)

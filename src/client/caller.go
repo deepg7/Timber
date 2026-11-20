@@ -35,12 +35,16 @@ func newCaller(brokers []string, deadline time.Duration) *caller {
 // call sends req and returns the reply. It retries until a broker other
 // than a NotLeader answers, ctx is done, or attempts have been failing for
 // longer than the deadline. Each attempt may take up to attemptTimeout.
-func (c *caller) call(ctx context.Context, req timber.Message, attemptTimeout time.Duration) (timber.Message, error) {
+// beforeRetry, if not nil, runs before every attempt after the first.
+func (c *caller) call(ctx context.Context, req timber.Message, attemptTimeout time.Duration, beforeRetry func()) (timber.Message, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	var failingSince time.Time // when the first failed attempt ended
 	for {
+		if !failingSince.IsZero() && beforeRetry != nil {
+			beforeRetry()
+		}
 		resp, err := c.try(ctx, req, attemptTimeout)
 		if err == nil {
 			nl, redirect := resp.(*timber.NotLeader)

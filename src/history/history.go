@@ -34,10 +34,13 @@ const (
 	Invoke Phase = "invoke" // the client is about to send the request
 	OK     Phase = "ok"     // the request succeeded
 	Fail   Phase = "fail"   // the request failed or timed out; it may still have taken effect
+	Resend Phase = "resend" // the client is sending a publish again, so it may be stored twice
 )
 
 // Event is one step of one client operation. A client records an Invoke
-// event before each operation, then an OK or Fail event after it.
+// event before each operation, then an OK or Fail event after it. A
+// publish records a Resend event, with its PublisherID and Seq, before
+// each attempt after the first.
 type Event struct {
 	Time  time.Time
 	Proc  string // the client that did the operation, e.g. "reader-2"

@@ -37,12 +37,18 @@ func (h *Harness) StartWorkload() (stop func() []history.Event) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	for i := range publishers {
-		c := h.newClient()
+		proc := fmt.Sprintf("pub-%d", i)
+		// A record sent again may be stored twice, and the checker allows
+		// that only where the history shows a resend.
+		var c *client.Client
+		c = h.newClient(func(seq uint64) {
+			h.record(rec, history.Event{Proc: proc, Op: history.Publish, Phase: history.Resend, PublisherID: c.ID(), Seq: seq})
+		})
 		rng := rand.New(rand.NewSource(h.seed + int64(i)))
-		wg.Go(func() { h.publishLoop(ctx, fmt.Sprintf("pub-%d", i), c, rng, rec) })
+		wg.Go(func() { h.publishLoop(ctx, proc, c, rng, rec) })
 	}
 	for i := range readers {
-		c := h.newClient()
+		c := h.newClient(nil)
 		wg.Go(func() { h.readLoop(ctx, fmt.Sprintf("reader-%d", i), c, rec) })
 	}
 
