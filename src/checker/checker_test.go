@@ -76,11 +76,11 @@ func TestCheck(t *testing.T) {
 			logs: [][]timber.Record{full, full, full},
 		},
 
-		// S1: agreement.
+		// Agreement.
 		{
 			name:   "readers see different records at one topic number",
 			events: run(read("reader-1", pos{"orders": 1}, o1), read("reader-2", pos{"orders": 1}, other)),
-			want:   "S1",
+			want:   "agreement",
 		},
 		{
 			name: "readers see different records at one global position",
@@ -88,25 +88,25 @@ func TestCheck(t *testing.T) {
 				read("reader-1", pos{"payments": 0}, p0),
 				read("reader-2", pos{"orders": 1}, rec("orders", 1, 1, "o1-at-@1")),
 			),
-			want: "S1",
+			want: "agreement",
 		},
 		{
 			name:   "a broker's log disagrees with a reader",
 			events: read("reader-1", pos{"orders": 1}, o1),
 			logs:   [][]timber.Record{{o0, p0, other}},
-			want:   "S1",
+			want:   "agreement",
 		},
 		{
 			name: "brokers' logs disagree",
 			logs: [][]timber.Record{full, {o0, p0, other, o2}},
-			want: "S1",
+			want: "agreement",
 		},
 
-		// S2: order without gaps.
+		// Order without gaps.
 		{
 			name:   "a gap",
 			events: read("reader-1", pos{"orders": 0}, o0, o2),
-			want:   "S2",
+			want:   "order",
 		},
 		{
 			name: "a repeat without a restart",
@@ -114,12 +114,12 @@ func TestCheck(t *testing.T) {
 				read("reader-1", pos{"orders": 0}, o0, o1),
 				read("reader-1", pos{"orders": 1}, o1),
 			),
-			want: "S2",
+			want: "order",
 		},
 		{
 			name:   "starts after the requested number",
 			events: read("reader-1", pos{"orders": 0}, o1),
-			want:   "S2",
+			want:   "order",
 		},
 		{
 			name: "a later read skips ahead",
@@ -127,36 +127,36 @@ func TestCheck(t *testing.T) {
 				read("reader-1", pos{"orders": 0}, o0),
 				read("reader-1", pos{"orders": 2}, o2),
 			),
-			want: "S2",
+			want: "order",
 		},
 		{
 			name:   "a read with no recorded start",
 			events: []history.Event{{Proc: "reader-1", Op: history.Read, Phase: history.OK, Records: []timber.Record{o0}}},
-			want:   "S2",
+			want:   "order",
 		},
 
-		// S4: durability.
+		// Durability.
 		{
 			name:   "an acknowledged record is missing from one broker",
 			events: run(published("pub-1", o0), published("pub-1", o1)),
 			logs:   [][]timber.Record{full, full, {o0, p0}},
-			want:   "S4",
+			want:   "durability",
 		},
 		{
 			name:   "a broker holds another record where one was acknowledged",
 			events: published("pub-1", o1),
 			logs:   [][]timber.Record{{o0, p0, other}},
-			want:   "S4",
+			want:   "durability",
 		},
 		{
 			name:   "a read returns another record where one was acknowledged",
 			events: run(published("pub-1", o1), read("reader-1", pos{"orders": 1}, other)),
-			want:   "S4",
+			want:   "durability",
 		},
 		{
 			name:   "two publishes acknowledged at the same place",
 			events: run(published("pub-1", o1), published("pub-2", other)),
-			want:   "S4",
+			want:   "durability",
 		},
 	}
 

@@ -1,6 +1,6 @@
 // Package timber holds the wire protocol shared by all Timber processes:
 // the message structs and the length-prefixed JSON framing used on TCP
-// connections. Only the Go standard library is used, per the proposal.
+// connections. Only the Go standard library is used.
 package timber
 
 import "encoding/json"
@@ -9,10 +9,10 @@ import "encoding/json"
 // before sending, and brokers reject larger publishes.
 const MaxRecordSize = 1 << 20
 
-// Record is one record in the global log. A committed record never changes
-// (S1, S3): its identity across topics is GlobalPos and within its topic is
+// Record is one record in the global log. A committed record never
+// changes: its identity across topics is GlobalPos and within its topic is
 // (Topic, TopicNum). A retried publish carries the same (PublisherID, Seq)
-// as the original, so duplicates are detectable (S6).
+// as the original, so duplicates are detectable.
 type Record struct {
 	GlobalPos   uint64
 	Topic       string
@@ -34,9 +34,9 @@ type Publish struct {
 	Seq         uint64
 }
 
-// PublishAck tells the publisher the record is committed (S4) and reports
-// the numbers the record carries. A retried publish may be stored a second
-// time with new numbers (S6 bounds when that can happen).
+// PublishAck tells the publisher the record is committed and reports the
+// numbers the record carries. A retried publish may be stored a second
+// time with new numbers, but only a retried one.
 type PublishAck struct {
 	Topic     string
 	TopicNum  uint64

@@ -61,8 +61,8 @@ type Harness struct {
 }
 
 // Start builds the broker binary and starts n brokers as processes. Broker
-// 0 is the leader, per Sprint 1. It fails the test if any broker does not
-// accept connections within a few seconds.
+// 0 is the fixed leader. It fails the test if any broker does not accept
+// connections within a few seconds.
 func Start(t *testing.T, n int, seed int64) *Harness {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "timber-run-")

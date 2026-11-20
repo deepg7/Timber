@@ -148,7 +148,7 @@ func TestPublishSkipsDeadBroker(t *testing.T) {
 
 // TestRetrySendsSameRecord has the leader hang up on the first attempt, as
 // if it crashed before acking. The retry must carry the same record ID, so
-// a duplicate is detectable (S6).
+// a duplicate is detectable.
 func TestRetrySendsSameRecord(t *testing.T) {
 	var log publishLog
 	ack := leader(&log)
