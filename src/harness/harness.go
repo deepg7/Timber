@@ -8,12 +8,13 @@
 // starts the controller. Kill, Restart, Freeze, Thaw, TearTail, SetLink
 // and Heal inject the faults; the first four also take the controller.
 // FinalLogs heals everything, waits for the logs to agree, stops the
-// cluster and returns the logs.
+// cluster and returns the logs. While a workload runs, every fault and
+// every heal is recorded in its history.
 //
-// The seed drives TearTail's torn-tail length and every process's
-// fault-rule draws, so a failing run can be replayed with the same seed. A
-// failed test keeps its run dir (process logs, data dirs, rules) and prints
-// where it is; a passing one is deleted.
+// The seed drives TearTail's torn-tail length, every process's fault-rule
+// draws and the workload's choices, so a failing run can be replayed with
+// the same seed. A failed test keeps its run dir (process logs, data dirs,
+// rules) and prints where it is; a passing one is deleted.
 package harness
 
 import (
@@ -34,6 +35,7 @@ import (
 
 	"p3/client"
 	"p3/faultnet"
+	"p3/history"
 	"p3/storage"
 	"p3/timber"
 )
@@ -66,6 +68,10 @@ type Harness struct {
 	cmds    map[int]*exec.Cmd // nil while a process is stopped
 	logF    map[int]*os.File
 	stopped map[int]bool
+
+	// rec is the running workload's history, which fault events go into
+	// too. nil when no workload is running.
+	rec *history.Recorder
 }
 
 // Start builds the binaries, starts n brokers as processes, and then
@@ -226,13 +232,15 @@ func (h *Harness) waitDial(i int, addr string, within time.Duration) {
 // newClient returns a client for the cluster, closed when the test ends.
 // Each attempt waits up to 2 s for its publish to commit before the client
 // sends it again: a publish sent again can be stored twice, and some tests
-// count records exactly.
-func (h *Harness) newClient() *client.Client {
+// count records exactly. onResend, if not nil, becomes the client's
+// OnResend.
+func (h *Harness) newClient(onResend func(seq uint64)) *client.Client {
 	h.t.Helper()
 	c, err := client.New(h.peers, client.Options{
 		RequestTimeout: 2 * time.Second,
 		PollTimeout:    pollTimeout,
 		Deadline:       5 * time.Second,
+		OnResend:       onResend,
 	})
 	if err != nil {
 		h.t.Fatal(err)
@@ -248,8 +256,9 @@ func (h *Harness) Kill(i int) {
 	if h.cmds[i] == nil {
 		return
 	}
-	h.cmds[i].Process.Kill() // SIGKILL
-	h.cmds[i].Wait()         // reap it
+	h.fault("kill", h.name(i), false, i == 0) // broker 0 is the fixed leader
+	h.cmds[i].Process.Kill()                  // SIGKILL
+	h.cmds[i].Wait()                          // reap it
 	h.cmds[i] = nil
 	h.stopped[i] = true
 }
@@ -263,12 +272,14 @@ func (h *Harness) Restart(i int) {
 	if i != Controller {
 		h.waitDial(i, h.peers[i], 5*time.Second)
 	}
+	h.fault("kill", h.name(i), true, false)
 }
 
 // Freeze pauses broker i, or the controller, with SIGSTOP; it does nothing
 // until Thaw.
 func (h *Harness) Freeze(i int) {
 	h.t.Helper()
+	h.fault("freeze", h.name(i), false, i == 0) // broker 0 is the fixed leader
 	if err := h.cmds[i].Process.Signal(syscall.SIGSTOP); err != nil {
 		h.t.Fatalf("freeze %s: %v", h.name(i), err)
 	}
@@ -280,6 +291,7 @@ func (h *Harness) Thaw(i int) {
 	if err := h.cmds[i].Process.Signal(syscall.SIGCONT); err != nil {
 		h.t.Fatalf("thaw %s: %v", h.name(i), err)
 	}
+	h.fault("freeze", h.name(i), true, false)
 }
 
 // TearTail appends the first k bytes of a valid frame to broker i's log,
@@ -319,15 +331,31 @@ func (h *Harness) TearTail(i int) {
 // rules file, so it takes effect within about 100 ms.
 func (h *Harness) SetLink(from, to int, rule faultnet.RuleJSON) {
 	h.t.Helper()
-	h.rules[fmt.Sprintf("b%d->b%d", from, to)] = rule
+	link := fmt.Sprintf("b%d->b%d", from, to)
+	h.fault("link", link, false, false)
+	h.rules[link] = rule
 	h.writeRules()
 }
 
 // Heal clears every fault rule.
 func (h *Harness) Heal() {
 	h.t.Helper()
+	healed := h.rules
 	h.rules = map[string]faultnet.RuleJSON{}
 	h.writeRules()
+	for link := range healed {
+		h.fault("link", link, true, false)
+	}
+}
+
+// fault adds a fault event to the running workload's history, if there is
+// one. A fault is recorded just before it starts and just after it heals,
+// so its window in the history covers all of it.
+func (h *Harness) fault(kind, target string, healed, leader bool) {
+	if h.rec == nil {
+		return
+	}
+	h.record(h.rec, history.Event{Proc: "harness", Op: history.Fault, Kind: kind, Target: target, Healed: healed, Leader: leader})
 }
 
 // FinalLogs heals all faults, then polls every data dir until all logs

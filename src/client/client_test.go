@@ -160,13 +160,17 @@ func TestRetrySendsSameRecord(t *testing.T) {
 		return ack(m)
 	})
 
-	c := newClient(t, []string{addr}, Options{})
+	var resends []uint64
+	c := newClient(t, []string{addr}, Options{OnResend: func(seq uint64) { resends = append(resends, seq) }})
 	if _, err := c.Publish(context.Background(), "orders", []byte("x")); err != nil {
 		t.Fatal(err)
 	}
 	got := log.get()
 	if len(got) != 2 || !reflect.DeepEqual(got[0], got[1]) {
 		t.Fatalf("leader got %+v, want the same publish twice", got)
+	}
+	if !reflect.DeepEqual(resends, []uint64{0}) {
+		t.Errorf("OnResend calls = %v, want one for Seq 0", resends)
 	}
 }
 

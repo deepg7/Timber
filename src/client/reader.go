@@ -28,7 +28,7 @@ type Reader struct {
 func (r *Reader) Next(ctx context.Context) ([]timber.Record, error) {
 	for {
 		req := &timber.Read{Positions: r.positions, MaxRecords: r.c.opts.MaxRecords}
-		resp, err := r.read.call(ctx, req, r.c.opts.PollTimeout+r.c.opts.RequestTimeout)
+		resp, err := r.read.call(ctx, req, r.c.opts.PollTimeout+r.c.opts.RequestTimeout, nil)
 		if err != nil {
 			return nil, err
 		}

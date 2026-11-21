@@ -22,9 +22,15 @@ type Op string
 const (
 	Publish Op = "publish"
 	Read    Op = "read"
-	// Restart marks a reader starting over, so the order check
-	// starts fresh for that reader.
+	// Save marks a reader saving its positions (Positions) to its file.
+	Save Op = "save"
+	// Restart marks a reader starting over from its file. Positions is
+	// what it loaded, if it loaded anything. The order check starts fresh
+	// for that reader.
 	Restart Op = "restart"
+	// Fault marks the harness injecting or healing a fault. Its Proc is
+	// "harness".
+	Fault Op = "fault"
 )
 
 // Phase says where in an operation an event was recorded.
@@ -34,10 +40,13 @@ const (
 	Invoke Phase = "invoke" // the client is about to send the request
 	OK     Phase = "ok"     // the request succeeded
 	Fail   Phase = "fail"   // the request failed or timed out; it may still have taken effect
+	Resend Phase = "resend" // the client is sending a publish again, so it may be stored twice
 )
 
 // Event is one step of one client operation. A client records an Invoke
-// event before each operation, then an OK or Fail event after it.
+// event before each operation, then an OK or Fail event after it. A
+// publish records a Resend event, with its PublisherID and Seq, before
+// each attempt after the first.
 type Event struct {
 	Time  time.Time
 	Proc  string // the client that did the operation, e.g. "reader-2"
@@ -56,9 +65,18 @@ type Event struct {
 
 	// Read fields. Positions is set on Invoke: the topic number the read
 	// starts from in each topic. Records is set on OK: what the read
-	// returned.
+	// returned. Save and Restart events set Positions too.
 	Positions map[string]uint64 `json:",omitempty"`
 	Records   []timber.Record   `json:",omitempty"`
+
+	// Fault fields. Kind is "kill", "freeze" or "link". Target is what the
+	// fault hit: a broker ("b0"), the controller ("c"), or a link
+	// ("b0->b1"). The event that ends a fault repeats Kind and Target and
+	// sets Healed. Leader is set when the target was the leader.
+	Kind   string `json:",omitempty"`
+	Target string `json:",omitempty"`
+	Healed bool   `json:",omitempty"`
+	Leader bool   `json:",omitempty"`
 }
 
 // PublishedRecord returns the record that a publish event describes.

@@ -141,3 +141,20 @@ func TestNoFaults(t *testing.T) {
 		})
 	}
 }
+
+// TestDeliveryTime runs the standard load on a healthy cluster: readers
+// must get 99% of records within 100 ms of their acknowledgement.
+func TestDeliveryTime(t *testing.T) {
+	for _, n := range sizes() {
+		t.Run(fmt.Sprintf("%d brokers", n), func(t *testing.T) {
+			h := Start(t, n, 200+int64(n))
+			stop := h.StartStandardLoad()
+			time.Sleep(brief(5 * time.Second))
+			events := stop()
+			for _, v := range checker.CheckProgress(events, checker.Limits{Delivery: 100 * time.Millisecond}) {
+				t.Errorf("%s violated: %s", v.Property, v.Detail)
+			}
+			checkRun(t, events, h.FinalLogs(10*time.Second))
+		})
+	}
+}
