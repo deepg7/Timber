@@ -327,6 +327,13 @@ func (c *Controller) save(s state) error {
 	return nil
 }
 
+// Saved returns the epoch and leader saved in dir, as a restarted
+// controller would load them.
+func Saved(dir string) (epoch uint64, leader int, err error) {
+	s, err := load(dir)
+	return s.Epoch, s.Leader, err
+}
+
 // load reads the saved state in dir. A missing file means a new cluster:
 // epoch 0 and no leader.
 func load(dir string) (state, error) {
