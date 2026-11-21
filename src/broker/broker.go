@@ -2,14 +2,18 @@
 // storage.Log and serves publishers and readers over TCP, one framed
 // timber.Message per request.
 //
-// Sprint 1 has a fixed leader (a flag, epoch always 1). The leader
+// Sprint 2 keeps a fixed leader (a flag) until the controller's
+// heartbeats take over the role in PR 21. Every broker tracks the epoch
+// its heartbeats name, saving a newer one to disk before acting on it,
+// and refuses replicated messages from any other epoch. The leader
 // replicates to every follower with one connection each (replicate.go):
 // it sends Appends and Commits, and the commit index is the highest count
 // that a majority of brokers have stored. A publish is acknowledged only
 // once the commit index covers it (S4), so with a majority down, writes
-// stop until they return — by plan, since Sprint 1 replaces no leader.
-// Followers reply NotLeader to client requests and store what the leader
-// pushes.
+// stop until they return — by plan, since Sprint 2 replaces no leader.
+// Followers reply NotLeader to client requests, check each replicated
+// batch against their log before storing any of it, and repair a diverged
+// tail by truncating it.
 package broker
 
 import (
@@ -46,6 +50,8 @@ type Broker struct {
 	log         *storage.Log
 
 	mu       sync.Mutex
+	epoch    uint64        // the adopted epoch; a newer one is saved to disk first
+	hbLeader int           // the leader the heartbeats name, or NoLeader
 	stored   []uint64      // stored[i]: how many records broker i holds
 	commit   uint64        // number of committed records; only grows
 	commitCh chan struct{} // closed and replaced whenever commit moves
@@ -72,6 +78,10 @@ func New(id, leader int, peers []string, data string, pollTimeout time.Duration,
 	if err != nil {
 		return nil, err
 	}
+	epoch := log.Epoch() // the epoch a heartbeat saved, kept across restarts
+	if epoch == 0 {
+		epoch = 1 // a fresh broker starts in the first epoch
+	}
 	stored := make([]uint64, len(peers))
 	stored[id] = log.Len() // records recovered from disk count as stored
 	b := &Broker{
@@ -80,6 +90,8 @@ func New(id, leader int, peers []string, data string, pollTimeout time.Duration,
 		peers:       peers,
 		pollTimeout: pollTimeout,
 		log:         log,
+		epoch:       epoch,
+		hbLeader:    timber.NoLeader,
 		stored:      stored,
 		commitCh:    make(chan struct{}),
 		appendedCh:  make(chan struct{}),
@@ -144,7 +156,7 @@ func (b *Broker) serveConn(conn net.Conn) {
 			return
 		}
 		if reply == nil {
-			continue // Commit and fenced Append get no reply
+			continue // Commit gets no reply
 		}
 		if err := timber.WriteMessage(conn, reply); err != nil {
 			return
@@ -169,6 +181,8 @@ func (b *Broker) handle(msg timber.Message) (timber.Message, error) {
 		return b.append(m)
 	case *timber.Commit:
 		return b.applyCommit(m)
+	case *timber.Heartbeat:
+		return b.heartbeat(m)
 	default:
 		// Any other message on a client connection is broken.
 		return nil, fmt.Errorf("broker: cannot handle %T", msg)
@@ -190,7 +204,7 @@ func (b *Broker) publish(m *timber.Publish) (timber.Message, error) {
 	b.mu.Lock()
 	rec := timber.Record{
 		GlobalPos:   b.log.Len(),
-		Epoch:       epoch,
+		Epoch:       b.epoch,
 		Topic:       m.Topic,
 		TopicNum:    b.log.TopicLen(m.Topic),
 		Data:        m.Data,

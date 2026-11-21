@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ type cluster struct {
 	dirs  []string
 	l     []net.Listener
 	b     []*Broker
+	stops []*sync.Once // closes b[i] once, whether from stop(i) or cleanup
 }
 
 func newCluster(t *testing.T, n int) *cluster {
@@ -37,6 +39,7 @@ func newCluster(t *testing.T, n int) *cluster {
 		t.Cleanup(func() { ln.Close() })
 	}
 	c.b = make([]*Broker, n)
+	c.stops = make([]*sync.Once, n)
 	return c
 }
 
@@ -51,8 +54,25 @@ func (c *cluster) start(i int) {
 		c.t.Fatal(err)
 	}
 	c.b[i] = b
+	stop := &sync.Once{}
+	c.stops[i] = stop
 	go b.Serve(c.l[i])
-	c.t.Cleanup(func() { b.Close() })
+	c.t.Cleanup(func() { stop.Do(func() { b.Close() }) })
+}
+
+// stop stops broker i and frees its port, so a later start(i) brings a
+// fresh broker up on the same address and data dir, the way a crashed
+// broker returns.
+func (c *cluster) stop(i int) {
+	c.t.Helper()
+	c.stops[i].Do(func() { c.b[i].Close() })
+	c.l[i].Close()
+	ln, err := net.Listen("tcp", c.peers[i]) // rebind the same address
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.l[i] = ln
+	c.b[i] = nil
 }
 
 // publish sends one publish to the leader and returns its ack.
