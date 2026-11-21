@@ -190,6 +190,7 @@ func (b *Broker) publish(m *timber.Publish) (timber.Message, error) {
 	b.mu.Lock()
 	rec := timber.Record{
 		GlobalPos:   b.log.Len(),
+		Epoch:       epoch,
 		Topic:       m.Topic,
 		TopicNum:    b.log.TopicLen(m.Topic),
 		Data:        m.Data,

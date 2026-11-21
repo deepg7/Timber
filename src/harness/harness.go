@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -61,8 +62,10 @@ type Harness struct {
 }
 
 // Start builds the broker binary and starts n brokers as processes. Broker
-// 0 is the fixed leader. It fails the test if any broker does not accept
-// connections within a few seconds.
+// 0 is the fixed leader. Broker i listens on port base+i, where base comes
+// from TIMBER_PORT_BASE (7000 if unset), so runs that overlap in time can
+// each be given their own ports. It fails the test if any broker does not
+// accept connections within a few seconds.
 func Start(t *testing.T, n int, seed int64) *Harness {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "timber-run-")
@@ -114,8 +117,14 @@ func Start(t *testing.T, n int, seed int64) *Harness {
 		t.Fatal(err)
 	}
 	rulesPath := h.writeRules()
+	base := 7000
+	if s := os.Getenv("TIMBER_PORT_BASE"); s != "" {
+		if base, err = strconv.Atoi(s); err != nil {
+			t.Fatalf("TIMBER_PORT_BASE=%q: %v", s, err)
+		}
+	}
 	for i := range n {
-		h.peers = append(h.peers, fmt.Sprintf("127.0.0.1:%d", 7000+i))
+		h.peers = append(h.peers, fmt.Sprintf("127.0.0.1:%d", base+i))
 	}
 	for i := range n {
 		h.start(i, rulesPath)
