@@ -1,5 +1,5 @@
 // Command bench measures publish throughput and latency against a running
-// Timber cluster (benchmark B1). Each publisher has its own connection and
+// Timber cluster. Each publisher has its own connection and
 // publishes fixed-size records to one topic, one at a time. bench prints
 // one CSV row: the settings, records/s, MB/s, and the median and 99th
 // percentile publish latency. -header prints the column names.

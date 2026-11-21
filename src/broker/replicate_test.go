@@ -43,7 +43,7 @@ func newCluster(t *testing.T, n int) *cluster {
 	return c
 }
 
-// start runs broker i. Broker 0 is the leader, per Sprint 1.
+// start runs broker i. Broker 0 is the fixed leader.
 func (c *cluster) start(i int) {
 	c.t.Helper()
 	if c.b[i] != nil {

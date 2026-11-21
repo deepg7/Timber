@@ -1,5 +1,5 @@
 // Command broker runs one Timber broker until it is killed. The leader is
-// fixed by a flag in Sprint 1; epoch is always 1.
+// fixed by a flag, and the epoch is always 1.
 package main
 
 import (
@@ -17,7 +17,7 @@ import (
 func main() {
 	id := flag.Int("id", -1, "this broker's index into -peers")
 	peers := flag.String("peers", "", "comma-separated addresses, one per broker (index = broker id)")
-	leader := flag.Int("leader", -1, "index of the leader (fixed in Sprint 1)")
+	leader := flag.Int("leader", -1, "index of the fixed leader")
 	data := flag.String("data", "", "data directory for this broker's log")
 	pollTimeout := flag.Duration("poll-timeout", 30*time.Second, "how long a read with nothing new waits before an empty batch")
 	faults := flag.String("faults", "", "fault-rules JSON file for broker-to-broker sends; empty means no faults")

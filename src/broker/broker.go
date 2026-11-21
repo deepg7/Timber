@@ -2,18 +2,17 @@
 // storage.Log and serves publishers and readers over TCP, one framed
 // timber.Message per request.
 //
-// Sprint 2 keeps a fixed leader (a flag) until the controller's
-// heartbeats take over the role in PR 21. Every broker tracks the epoch
-// its heartbeats name, saving a newer one to disk before acting on it,
-// and refuses replicated messages from any other epoch. The leader
-// replicates to every follower with one connection each (replicate.go):
-// it sends Appends and Commits, and the commit index is the highest count
-// that a majority of brokers have stored. A publish is acknowledged only
-// once the commit index covers it (S4), so with a majority down, writes
-// stop until they return — by plan, since Sprint 2 replaces no leader.
-// Followers reply NotLeader to client requests, check each replicated
-// batch against their log before storing any of it, and repair a diverged
-// tail by truncating it.
+// The leader is fixed by a flag until the controller's heartbeats take
+// over the role. Every broker tracks the epoch its heartbeats name,
+// saving a newer one to disk before acting on it, and refuses replicated
+// messages from any other epoch. The leader replicates to every follower
+// with one connection each (replicate.go): it sends Appends and Commits,
+// and the commit index is the highest count that a majority of brokers
+// have stored. A publish is acknowledged only once the commit index
+// covers it, so with a majority down, writes stop until they return,
+// since no broker replaces a failed leader. Followers reply NotLeader to
+// client requests, check each replicated batch against their log before
+// storing any of it, and repair a diverged tail by truncating it.
 package broker
 
 import (
@@ -70,7 +69,7 @@ type Broker struct {
 }
 
 // New opens the broker's log in data and prepares it to serve clients.
-// peers[leader] is the fixed Sprint 1 leader; this broker is peers[id].
+// peers[leader] is the fixed leader; this broker is peers[id].
 // A non-empty faults names a fault-rules file (reloaded as it changes,
 // seeded with seed); an empty one means no faults.
 func New(id, leader int, peers []string, data string, pollTimeout time.Duration, faultsFile string, seed int64) (*Broker, error) {
@@ -111,7 +110,7 @@ func New(id, leader int, peers []string, data string, pollTimeout time.Duration,
 }
 
 // Close stops the replicators and closes the log. It does not stop Serve;
-// Sprint 1 brokers are stopped by killing the process.
+// brokers are stopped by killing the process.
 func (b *Broker) Close() error {
 	close(b.quit)
 	if b.faults != nil {
@@ -222,7 +221,7 @@ func (b *Broker) publish(m *timber.Publish) (timber.Message, error) {
 	close(b.appendedCh) // wake the replicators: there is something to push
 	b.appendedCh = make(chan struct{})
 
-	// A publish is acknowledged only once committed (S4): the follower
+	// A publish is acknowledged only once committed: the follower
 	// replicators ack stored counts into setCommit, which wakes this wait.
 	pos := rec.GlobalPos
 	for b.commit <= pos {

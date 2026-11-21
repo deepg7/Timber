@@ -10,13 +10,12 @@ import (
 	"p3/timber"
 )
 
-// Follower-side tests for PR 20 (epochs, batch check, repair): a
-// hand-made Heartbeat raises the epoch and is saved to disk before the
-// Status reply, a hand-made Append is checked against the log before any
-// of it is stored, and a wrong tail is truncated so the log ends
-// identical to the leader's. All messages go to a lone follower (broker 1
-// of a 2-broker cluster whose leader never starts), so nothing here
-// depends on the leader side.
+// Follower-side tests: a hand-made Heartbeat raises the epoch and is
+// saved to disk before the Status reply, a hand-made Append is checked
+// against the log before any of it is stored, and a wrong tail is
+// truncated so the log ends identical to the leader's. All messages go to
+// a lone follower (broker 1 of a 2-broker cluster whose leader never
+// starts), so nothing here depends on the leader side.
 //
 // Epochs 1 and 2 in these tests stand for what the controller would name:
 // records of epoch 1 are the fixed leader's, and epoch-2 records are the
@@ -213,8 +212,9 @@ func TestAppendTruncatesLongWrongTail(t *testing.T) {
 }
 
 // TestAppendRejectsOtherEpochs: an Append from an older epoch is refused
-// with our newer epoch (D13's step-down trigger), and from a newer one
-// with our older epoch (D14) — only the heartbeat raises the epoch.
+// with our newer epoch, so a replaced leader learns at once it is deposed;
+// one from a newer epoch is refused with our older epoch, since only the
+// controller's heartbeat may raise the epoch.
 func TestAppendRejectsOtherEpochs(t *testing.T) {
 	c := newCluster(t, 2)
 	c.start(1)

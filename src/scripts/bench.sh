@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bench.sh runs benchmark B1: publish throughput and latency on 1, 3 and 5
+# bench.sh measures publish throughput and latency on 1, 3 and 5
 # brokers, with 100 B, 1 KB and 10 KB records. Every broker-to-broker
 # message gets 0.5 ms of extra delay, standing in for the network between
 # machines. Publishers go as fast as they can. It prints CSV: a header,

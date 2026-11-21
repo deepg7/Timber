@@ -22,7 +22,7 @@ type Op string
 const (
 	Publish Op = "publish"
 	Read    Op = "read"
-	// Restart marks a reader starting over, so the order check (S2)
+	// Restart marks a reader starting over, so the order check
 	// starts fresh for that reader.
 	Restart Op = "restart"
 )

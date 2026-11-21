@@ -8,9 +8,9 @@
 // when the commit index moves and at least every 100 ms, so a lost Commit
 // is repaired by the next tick.
 //
-// Catch-up and repair are one rule (D5): the leader resends from wherever
-// the follower last verified, and the follower checks every batch against
-// its log before storing any of it. A batch that starts past its end, or
+// Catch-up and repair are one rule: the leader resends from wherever the
+// follower last verified, and the follower checks every batch against its
+// log before storing any of it. A batch that starts past its end, or
 // whose PrevEpoch is not the epoch of the record before it, is refused
 // with UpTo naming where to resend from — the follower's commit point
 // when PrevEpoch disagrees, since everything before it is committed and
@@ -33,7 +33,7 @@ const (
 	commitInterval = 100 * time.Millisecond
 	dialRetry      = 100 * time.Millisecond
 	// shortcut: only one Append is in flight per follower. Pipeline several
-	// only if benchmark B1 shows this is the bottleneck.
+	// only if the replication benchmark shows this is the bottleneck.
 	appendBytes = 1 << 20
 )
 
@@ -205,11 +205,11 @@ func (b *Broker) commitNow() uint64 {
 	return b.commit
 }
 
-// append checks the leader's batch against our log (D5) before storing
-// any of it, and acks only what it verified — never our full count, since
-// a tail left by an old leader may differ. A batch that starts past our
-// end is refused with UpTo: our end, so the leader resends from there. A
-// batch whose PrevEpoch is not the epoch of our record just before it is
+// append checks the leader's batch against our log before storing any of
+// it, and acks only what it verified — never our full count, since a tail
+// left by an old leader may differ. A batch that starts past our end is
+// refused with UpTo: our end, so the leader resends from there. A batch
+// whose PrevEpoch is not the epoch of our record just before it is
 // refused with UpTo: our commit point — everything before it is
 // committed, so every later leader holds those records and can resend
 // from there. Inside a batch that lines up, the first overlapping
@@ -217,9 +217,9 @@ func (b *Broker) commitNow() uint64 {
 // log is truncated there and the rest of the batch stored.
 //
 // An Append from another epoch is refused with our epoch: a lower one
-// tells a replaced leader it is deposed at once (D13), a higher one tells
-// an over-eager leader we have not fenced yet (D14) — only the
-// controller's heartbeat raises the epoch.
+// tells a replaced leader it is deposed at once, a higher one tells an
+// over-eager leader we have not fenced yet — only the controller's
+// heartbeat raises the epoch.
 func (b *Broker) append(m *timber.Append) (timber.Message, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -277,10 +277,9 @@ func (b *Broker) append(m *timber.Append) (timber.Message, error) {
 
 // applyCommit records the leader's commit index. A Commit from another
 // epoch is refused like an Append: since Commit has no reply, the
-// broker's epoch rides an AppendAck, which the sender's reader will
-// treat as an error and reconnect — until PR 21 makes a deposed leader
-// step down on it. Followers do not serve reads yet, so the commit index
-// is only remembered.
+// broker's epoch rides an AppendAck, which the sender's reader will see
+// as an error and answer with a reconnect. Followers do not serve reads
+// yet, so the commit index is only remembered.
 func (b *Broker) applyCommit(m *timber.Commit) (timber.Message, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
