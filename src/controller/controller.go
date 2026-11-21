@@ -159,9 +159,22 @@ func (c *Controller) decide() error {
 	defer unheard.Stop()
 	var waitRest <-chan time.Time // set while a majority waits for the rest
 
+	// rearm resets the detection timeout, first dropping a tick that
+	// fired but no one has read: a stale tick read later would look like
+	// a fresh timeout and fence a leader that answered in time.
+	rearm := func() {
+		if !unheard.Stop() {
+			select {
+			case <-unheard.C:
+			default:
+			}
+		}
+		unheard.Reset(c.detect)
+	}
+
 	appoint := func(epoch uint64, best int) error {
 		waitRest = nil
-		unheard.Reset(c.detect)
+		rearm()
 		return c.save(state{epoch, best})
 	}
 
@@ -175,7 +188,7 @@ func (c *Controller) decide() error {
 			latest[r.from] = r.status
 			if leader != timber.NoLeader {
 				if r.from == leader {
-					unheard.Reset(c.detect)
+					rearm()
 				}
 				continue
 			}
