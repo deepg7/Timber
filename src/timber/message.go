@@ -12,7 +12,7 @@ const MaxRecordSize = 1 << 20
 // Record is one record in the global log. A committed record never
 // changes: its identity across topics is GlobalPos and within its topic is
 // (Topic, TopicNum). A retried publish carries the same (PublisherID, Seq)
-// as the original, so duplicates are detectable (S6).
+// as the original, so duplicates are detectable.
 //
 // Epoch is the epoch of the leader that stored the record. Each epoch has
 // one leader, and a leader only appends, so (GlobalPos, Epoch) names

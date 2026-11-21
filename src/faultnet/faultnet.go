@@ -90,10 +90,16 @@ func New(self, path string, seed int64) *Net {
 // Close stops the reload goroutine. It does not close connections.
 func (n *Net) Close() { close(n.stop) }
 
-// Send applies the rule for the link self->to, then writes msg to conn.
-// On a blocked link or a drop the message silently vanishes and Send
-// returns nil: the protocol above detects the loss through missing acks.
+// Send is SendFrame with an empty header.
 func (n *Net) Send(conn net.Conn, to string, msg timber.Message) error {
+	return n.SendFrame(conn, to, timber.Header{}, msg)
+}
+
+// SendFrame applies the rule for the link self->to, then writes msg with
+// header h to conn. On a blocked link or a drop the message silently
+// vanishes and SendFrame returns nil: the protocol above detects the loss
+// through missing replies.
+func (n *Net) SendFrame(conn net.Conn, to string, h timber.Header, msg timber.Message) error {
 	r := n.ruleFor(n.self + "->" + to)
 	if r.Block || n.chance(r.Drop) {
 		return nil
@@ -110,7 +116,7 @@ func (n *Net) Send(conn net.Conn, to string, msg timber.Message) error {
 		// Go's net.Conn implementations never interleave two Writes on one
 		// connection. A lock shared by all links would let a write blocked
 		// on one frozen peer stall the sends to every other peer.
-		if err := timber.WriteMessage(conn, msg); err != nil {
+		if err := timber.WriteFrame(conn, h, msg); err != nil {
 			return err
 		}
 	}

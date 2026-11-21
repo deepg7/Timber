@@ -240,19 +240,29 @@ func (l *Log) Epoch() uint64 {
 }
 
 // SaveEpoch replaces the saved epoch with e and returns once it is on
-// disk. The new file is written beside the old one and renamed over it,
-// so a crash leaves either the old epoch or the new one, never a mix. If
-// it fails, Epoch still returns the old value, but the file may hold
-// either one.
+// disk. If it fails, Epoch still returns the old value, but the file may
+// hold either one.
 func (l *Log) SaveEpoch(e uint64) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	tmp := filepath.Join(l.dir, epochName+".tmp")
+	if err := WriteFileAtomic(l.dir, epochName, []byte(fmt.Sprintln(e))); err != nil {
+		return err
+	}
+	l.epoch = e
+	return nil
+}
+
+// WriteFileAtomic replaces the file name in dir with data and returns once
+// it is on disk. The new file is written beside the old one and renamed
+// over it, so a crash leaves either the old contents or the new ones,
+// never a mix.
+func WriteFileAtomic(dir, name string, data []byte) error {
+	tmp := filepath.Join(dir, name+".tmp")
 	f, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintln(f, e); err != nil {
+	if _, err := f.Write(data); err != nil {
 		f.Close()
 		return err
 	}
@@ -263,16 +273,12 @@ func (l *Log) SaveEpoch(e uint64) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, filepath.Join(l.dir, epochName)); err != nil {
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
 		return err
 	}
 	// Like a new file's name, the rename is only durable once the
 	// directory is fsynced.
-	if err := syncDir(l.dir); err != nil {
-		return err
-	}
-	l.epoch = e
-	return nil
+	return syncDir(dir)
 }
 
 // loadEpoch reads the epoch file in dir. A missing file means no epoch was
