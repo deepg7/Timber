@@ -2,8 +2,8 @@
 // takes the run's history (what every client did) and each broker's log at
 // the end of the run, and reports every way they break a property.
 //
-// Sprint 1 covers S1 (agreement), S2 (order without gaps) and S4
-// (durability).
+// It checks three properties: agreement, order without gaps, and
+// durability.
 package checker
 
 import (
@@ -16,13 +16,13 @@ import (
 
 // Violation is one way a run broke the specification.
 type Violation struct {
-	Property string // "S1", "S2" or "S4"
+	Property string // "agreement", "order" or "durability"
 	Detail   string
 }
 
 func (v Violation) String() string { return v.Property + ": " + v.Detail }
 
-// Check returns every violation of S1, S2 and S4 in a run.
+// Check returns every violation of the three properties in a run.
 //
 // events is the run's history, in time order. logs holds each broker's
 // log, read after all faults have healed and every broker has caught up;
@@ -30,16 +30,16 @@ func (v Violation) String() string { return v.Property + ": " + v.Detail }
 // storage.ReadAll returns it.
 func Check(events []history.Event, logs [][]timber.Record) []Violation {
 	var vs []Violation
-	vs = append(vs, checkS1(events, logs)...)
-	vs = append(vs, checkS2(events)...)
-	vs = append(vs, checkS4(events, logs)...)
+	vs = append(vs, checkAgreement(events, logs)...)
+	vs = append(vs, checkOrder(events)...)
+	vs = append(vs, checkDurability(events, logs)...)
 	return vs
 }
 
-// checkS1 checks agreement: everyone who sees a record at a topic number,
+// checkAgreement checks agreement: everyone who sees a record at a topic number,
 // or at a global position, sees the same record there. "Everyone" is every
 // reader, plus every broker's final log.
-func checkS1(events []history.Event, logs [][]timber.Record) []Violation {
+func checkAgreement(events []history.Event, logs [][]timber.Record) []Violation {
 	type sighting struct {
 		rec timber.Record
 		by  string // who saw it, for the error message
@@ -56,7 +56,7 @@ func checkS1(events []history.Event, logs [][]timber.Record) []Violation {
 				continue
 			}
 			if !same(prev.rec, r) {
-				vs = append(vs, Violation{"S1", fmt.Sprintf("at %s, %s saw %s but %s saw %s",
+				vs = append(vs, Violation{"agreement", fmt.Sprintf("at %s, %s saw %s but %s saw %s",
 					p, prev.by, describe(prev.rec), by, describe(r))})
 			}
 		}
@@ -77,11 +77,11 @@ func checkS1(events []history.Event, logs [][]timber.Record) []Violation {
 	return vs
 }
 
-// checkS2 checks order without gaps: between restarts, a reader receives
+// checkOrder checks order without gaps: between restarts, a reader receives
 // each topic's records in increasing number, starting at the number it
 // asked for, with none skipped or repeated. A record from a topic the reader
 // has no recorded read of is reported too, since its order can't be checked.
-func checkS2(events []history.Event) []Violation {
+func checkOrder(events []history.Event) []Violation {
 	var vs []Violation
 	// next[reader][topic] is the topic number that reader must receive next.
 	next := map[string]map[string]uint64{}
@@ -116,10 +116,10 @@ func checkS2(events []history.Event) []Violation {
 					// The reader never asked for this topic, or the
 					// recording lost where it started. Either way the order
 					// can't be checked, and that must not pass as clean.
-					vs = append(vs, Violation{"S2", fmt.Sprintf("%s received %s#%d with no recorded read of %s",
+					vs = append(vs, Violation{"order", fmt.Sprintf("%s received %s#%d with no recorded read of %s",
 						e.Proc, r.Topic, r.TopicNum, r.Topic)})
 				case r.TopicNum != want:
-					vs = append(vs, Violation{"S2", fmt.Sprintf("%s received %s#%d, expected %s#%d",
+					vs = append(vs, Violation{"order", fmt.Sprintf("%s received %s#%d, expected %s#%d",
 						e.Proc, r.Topic, r.TopicNum, r.Topic, want)})
 				}
 				// Continue from the record received, so one problem is
@@ -131,10 +131,10 @@ func checkS2(events []history.Event) []Violation {
 	return vs
 }
 
-// checkS4 checks durability: every acknowledged record is at the topic
+// checkDurability checks durability: every acknowledged record is at the topic
 // number and global position its acknowledgement reported, in every read
 // of those places and in every broker's final log.
-func checkS4(events []history.Event, logs [][]timber.Record) []Violation {
+func checkDurability(events []history.Event, logs [][]timber.Record) []Violation {
 	var vs []Violation
 
 	// Collect the acknowledged records. Two different records acknowledged
@@ -149,7 +149,7 @@ func checkS4(events []history.Event, logs [][]timber.Record) []Violation {
 		acked = append(acked, r)
 		for _, p := range places(r) {
 			if prev, ok := ackedAt[p]; ok && !same(prev, r) {
-				vs = append(vs, Violation{"S4", fmt.Sprintf("two publishes were acknowledged at %s: %s and %s",
+				vs = append(vs, Violation{"durability", fmt.Sprintf("two publishes were acknowledged at %s: %s and %s",
 					p, describe(prev), describe(r))})
 			}
 			ackedAt[p] = r
@@ -164,7 +164,7 @@ func checkS4(events []history.Event, logs [][]timber.Record) []Violation {
 		for _, r := range e.Records {
 			for _, p := range places(r) {
 				if a, ok := ackedAt[p]; ok && !same(a, r) {
-					vs = append(vs, Violation{"S4", fmt.Sprintf("%s read %s at %s, where %s was acknowledged",
+					vs = append(vs, Violation{"durability", fmt.Sprintf("%s read %s at %s, where %s was acknowledged",
 						e.Proc, describe(r), p, describe(a))})
 				}
 			}
@@ -178,10 +178,10 @@ func checkS4(events []history.Event, logs [][]timber.Record) []Violation {
 		for _, a := range acked {
 			switch {
 			case a.GlobalPos >= uint64(len(log)):
-				vs = append(vs, Violation{"S4", fmt.Sprintf("broker %d's log has %d records, so it is missing acknowledged %s",
+				vs = append(vs, Violation{"durability", fmt.Sprintf("broker %d's log has %d records, so it is missing acknowledged %s",
 					i, len(log), describe(a))})
 			case !same(log[a.GlobalPos], a):
-				vs = append(vs, Violation{"S4", fmt.Sprintf("broker %d holds %s at @%d, where %s was acknowledged",
+				vs = append(vs, Violation{"durability", fmt.Sprintf("broker %d holds %s at @%d, where %s was acknowledged",
 					i, describe(log[a.GlobalPos]), a.GlobalPos, describe(a))})
 			}
 		}

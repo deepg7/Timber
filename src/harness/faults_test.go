@@ -1,7 +1,7 @@
 package harness
 
-// What the Sprint 1 fault tests share: the cluster sizes they run with and
-// checkRun, which checks a run against S1, S2 and S4 and checks that every
+// What the fault tests share: the cluster sizes they run with and
+// checkRun, which checks a run with the checker and checks that every
 // broker ends with the same log. TestNoFaults is the baseline, with the
 // workload on a healthy cluster. A fault test does the same, but injects its
 // fault while the workload runs and heals it before the check.
@@ -88,7 +88,7 @@ func testFault(t *testing.T, seed int64, fault func(h *Harness) (keep time.Durat
 	}
 }
 
-// checkRun fails the test if the run broke S1, S2 or S4, or if a broker's
+// checkRun fails the test if the checker finds a violation, or if a broker's
 // final log differs from the leader's. It also checks the workload itself:
 // every operation finished, and something was acknowledged and read, since
 // a run that did nothing checks nothing.

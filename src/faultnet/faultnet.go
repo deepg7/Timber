@@ -1,10 +1,10 @@
 // Package faultnet wraps message sends with per-link fault rules for the
-// Sprint 1 fault tests: block, drop, delay with jitter, duplicate. Rules
+// fault tests: block, drop, delay with jitter, duplicate. Rules
 // come from a JSON file like {"b0->b1": {"drop": 0.2}} that is reread every
 // 100 ms; with no file, sends pass through unchanged. Each message is sent
 // by exactly one process, so sender-side rules cover both directions of
 // every link. See rules.example.json for a sample. Only the Go standard
-// library is used, per the proposal.
+// library is used.
 package faultnet
 
 import (
@@ -61,7 +61,7 @@ type Net struct {
 // starts a goroutine that reloads it every 100 ms; Close stops that.
 // Send blocks while a rule delays a message, so keep at most one Send in
 // flight per link unless reordering is wanted (the leader sends one Append
-// at a time per follower in Sprint 1).
+// at a time per follower).
 func New(self, path string, seed int64) *Net {
 	n := &Net{
 		self: self,

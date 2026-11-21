@@ -11,8 +11,8 @@
 // Catch-up is self-correcting with no repair logic: the follower always
 // acks its full stored count, the leader resends from wherever the
 // follower reports being, and the follower skips what it already has.
-// Sprint 1 needs no divergence repair: the leader fsyncs before it sends,
-// so no follower ever holds a record the leader lacks.
+// With a fixed leader there is no divergence to repair: the leader fsyncs
+// before it sends, so no follower ever holds a record the leader lacks.
 package broker
 
 import (
@@ -24,12 +24,12 @@ import (
 )
 
 const (
-	epoch          = 1 // Sprint 1: the leader is fixed, the epoch never changes
+	epoch          = 1 // the leader is fixed, so the epoch never changes
 	ackTimeout     = 500 * time.Millisecond
 	commitInterval = 100 * time.Millisecond
 	dialRetry      = 100 * time.Millisecond
 	// shortcut: only one Append is in flight per follower. Pipeline several
-	// only if benchmark B1 shows this is the bottleneck.
+	// only if the replication benchmark shows this is the bottleneck.
 	appendBytes = 1 << 20
 )
 
@@ -189,8 +189,9 @@ func (b *Broker) commitNow() uint64 {
 // append stores what the leader pushed that we lack, then always reports
 // the broker's full stored count — which is how the leader learns where a
 // restarted or wiped follower really is. A batch starting past our log
-// would leave a gap, so we store nothing and still ack our count; Sprint 1
-// never diverges (the leader fsyncs before it sends), and Sprint 2 repairs.
+// would leave a gap, so we store nothing and still ack our count. With a
+// fixed leader no log diverges (the leader fsyncs before it sends), so
+// there is nothing to repair.
 func (b *Broker) append(m *timber.Append) (timber.Message, error) {
 	if m.Epoch != epoch {
 		return nil, nil // fenced: an old leader's Appends are ignored, no reply
@@ -216,7 +217,7 @@ func (b *Broker) append(m *timber.Append) (timber.Message, error) {
 }
 
 // applyCommit records the leader's commit index. Followers do not serve
-// reads in Sprint 1, so this is only remembered; Sprint 2 reads use it.
+// reads, so for now this is only remembered.
 func (b *Broker) applyCommit(m *timber.Commit) (timber.Message, error) {
 	if m.Epoch != epoch {
 		return nil, nil // fenced, no reply
