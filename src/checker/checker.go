@@ -55,9 +55,10 @@ func Check(events []history.Event, logs [][]timber.Record) []Violation {
 type Limits struct {
 	// Delivery bounds the 99th percentile of the time from a record's
 	// acknowledgement until each reader reading its topic receives it.
-	// Records acknowledged during a fault, or within Delivery before one,
-	// are left out. It only makes sense for a run at a steady, moderate
-	// load.
+	// A record's measurement is left out if any fault touches the time
+	// from its acknowledgement to its delivery, or to the end of the run
+	// when it was never received. It only makes sense for a run at a
+	// steady, moderate load.
 	Delivery time.Duration
 
 	// Recovery bounds the time from the leader being killed or frozen
@@ -445,7 +446,9 @@ func faultWindows(events []history.Event) []window {
 // receive every acknowledged record in a topic it reads, from the first
 // number it asked for on; its delay for a record is the time from the
 // acknowledgement to the first read that returned it. A record it never
-// received counts with the delay up to the end of the run.
+// received counts with the delay up to the end of the run. A measurement
+// is left out when a fault touches the interval it covers, since a fault
+// that starts long after the acknowledgement can still hold the delivery.
 func checkDelivery(events []history.Event, limit time.Duration, faults []window) []Violation {
 	acked := map[uint64]history.Event{}      // global position → its publish's OK event
 	from := map[string]map[string]uint64{}   // reader → topic → first number asked for
@@ -484,14 +487,17 @@ func checkDelivery(events []history.Event, limit time.Duration, faults []window)
 			if !reads || a.TopicNum < first {
 				continue
 			}
-			if slices.ContainsFunc(faults, func(w window) bool { return w.overlaps(a.Time, a.Time.Add(limit)) }) {
+			to, ok := got[reader][pos]
+			if !ok {
+				if end.Sub(a.Time) <= limit {
+					continue // the run ended too soon to tell
+				}
+				to = end // never received: the delay runs to the end of the run
+			}
+			if slices.ContainsFunc(faults, func(w window) bool { return w.overlaps(a.Time, to) }) {
 				continue
 			}
-			if at, ok := got[reader][pos]; ok {
-				delays = append(delays, at.Sub(a.Time))
-			} else if end.Sub(a.Time) > limit {
-				delays = append(delays, end.Sub(a.Time))
-			}
+			delays = append(delays, to.Sub(a.Time))
 		}
 	}
 	if len(delays) == 0 {

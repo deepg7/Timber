@@ -374,6 +374,26 @@ func TestCheckProgress(t *testing.T) {
 			),
 		},
 		{
+			name: "a record acked before a fault but delivered after the heal is left out",
+			events: run(
+				waiting,
+				at(0, published("pub-1", o0)...),
+				at(300*ms, fault("kill", "b0", true)),
+				at(4*s, healed("kill", "b0")),
+				at(5*s, read("reader-1", nil, o0)[1]),
+			),
+		},
+		{
+			name: "delivered on time before a later fault still counts",
+			events: run(
+				waiting,
+				at(0, published("pub-1", o0)...),
+				at(20*ms, read("reader-1", nil, o0)[1]),
+				at(300*ms, fault("kill", "b0", true)),
+				at(s, healed("kill", "b0")),
+			),
+		},
+		{
 			name:   "never delivered while the run went on",
 			events: run(waiting, at(0, published("pub-1", o0)...), at(s, published("pub-1", p0)...)),
 			want:   "delivery time",
