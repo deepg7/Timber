@@ -90,6 +90,9 @@ func New(self, path string, seed int64) *Net {
 // Close stops the reload goroutine. It does not close connections.
 func (n *Net) Close() { close(n.stop) }
 
+// Name returns the name n sends as: the left side of its links' rules.
+func (n *Net) Name() string { return n.self }
+
 // Send is SendFrame with an empty header.
 func (n *Net) Send(conn net.Conn, to string, msg timber.Message) error {
 	return n.SendFrame(conn, to, timber.Header{}, msg)

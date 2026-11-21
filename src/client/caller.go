@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
+	"p3/faultnet"
 	"p3/timber"
 )
 
@@ -21,15 +23,17 @@ const retryDelay = 50 * time.Millisecond
 type caller struct {
 	brokers  []string
 	deadline time.Duration
+	faults   *faultnet.Net // nil means no faults
 
 	mu   sync.Mutex // held for a whole call, so requests never overlap on conn
 	i    int        // index in brokers of the broker tried last from the list
 	addr string     // the broker requests go to: brokers[i], or a redirect target
 	conn net.Conn   // open connection to addr, or nil
+	id   uint64     // the ID of the last request sent
 }
 
-func newCaller(brokers []string, deadline time.Duration) *caller {
-	return &caller{brokers: brokers, deadline: deadline, addr: brokers[0]}
+func newCaller(brokers []string, deadline time.Duration, faults *faultnet.Net) *caller {
+	return &caller{brokers: brokers, deadline: deadline, faults: faults, addr: brokers[0]}
 }
 
 // call sends req and returns the reply. It retries until a broker other
@@ -92,18 +96,46 @@ func (c *caller) try(ctx context.Context, req timber.Message, timeout time.Durat
 		c.conn = conn
 	}
 	// A parked read can wait for a long time. If ctx is cancelled, closing
-	// the connection makes the blocked ReadMessage return at once.
+	// the connection makes the blocked read return at once.
 	conn := c.conn
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
+	defer func() {
+		// Cancelled just as the reply arrived: conn is closed, so drop it.
+		if !stop() {
+			c.drop()
+		}
+	}()
 
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return nil, err
 	}
-	if err := timber.WriteMessage(conn, req); err != nil {
+	c.id++
+	if err := c.send(conn, timber.Header{ID: c.id}, req); err != nil {
 		return nil, err
 	}
-	return timber.ReadMessage(conn)
+	// A reply with another ID answers an earlier request: a copy the link
+	// duplicated. Taking it would answer this request with the wrong reply.
+	for {
+		h, resp, err := timber.ReadFrame(conn)
+		if err != nil || h.ID == c.id {
+			return resp, err
+		}
+	}
+}
+
+// send writes req to conn, through the fault rules for the link to the
+// broker when the caller has them. The link is named by the broker's place
+// in the list, or by its address if a redirect named one not in the list.
+func (c *caller) send(conn net.Conn, h timber.Header, req timber.Message) error {
+	if c.faults == nil {
+		return timber.WriteFrame(conn, h, req)
+	}
+	to := c.addr
+	if i := slices.Index(c.brokers, c.addr); i >= 0 {
+		to = fmt.Sprintf("b%d", i)
+	}
+	h.From = c.faults.Name()
+	return c.faults.SendFrame(conn, to, h, req)
 }
 
 // next moves to the next broker in the list, wrapping around.

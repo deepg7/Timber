@@ -204,3 +204,57 @@ func TestBlockedLinkCatchUp(t *testing.T) {
 		t.Fatalf("follower 1 caught up to %d records, want 3", len(logs[1]))
 	}
 }
+
+// TestClientLinkBlocked blocks one client's link to the leader. The other
+// brokers send it back to the leader, so its publishes fail and none is
+// stored, while another client still publishes. Once the link heals, the
+// first client publishes again.
+func TestClientLinkBlocked(t *testing.T) {
+	h := Start(t, 3, 6)
+	faults := faultnet.New("pub", filepath.Join(h.dir, "rules.json"), h.seed)
+	t.Cleanup(faults.Close)
+	newClient := func(faults *faultnet.Net) *client.Client {
+		c, err := client.New(h.peers, client.Options{
+			RequestTimeout: 500 * time.Millisecond,
+			PollTimeout:    pollTimeout,
+			Deadline:       2 * time.Second,
+			Faults:         faults,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	cut, other := newClient(faults), newClient(nil)
+
+	publish(t, cut, "orders", "before")
+	h.rules["pub->b0"] = faultnet.RuleJSON{Block: true}
+	h.writeRules()
+	time.Sleep(250 * time.Millisecond) // the client rereads the rules every 100 ms
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_, err := cut.Publish(ctx, "orders", []byte("blocked"))
+	cancel()
+	if err == nil {
+		t.Fatal("a publish over the blocked link to the leader was acknowledged")
+	}
+	publish(t, other, "orders", "other")
+
+	h.Heal()
+	time.Sleep(250 * time.Millisecond)
+	publish(t, cut, "orders", "after")
+
+	logs := h.FinalLogs(5 * time.Second)
+	for i := range logs[1:] {
+		if !reflect.DeepEqual(logs[0], logs[1+i]) {
+			t.Fatalf("broker %d's log differs from the leader's", 1+i)
+		}
+	}
+	var got []string
+	for _, r := range logs[0] {
+		got = append(got, string(r.Data))
+	}
+	if want := []string{"before", "other", "after"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("leader's log holds %q, want %q", got, want)
+	}
+}

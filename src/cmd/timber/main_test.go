@@ -66,7 +66,7 @@ func fakeCluster(t *testing.T) string {
 			go func() {
 				defer conn.Close()
 				for {
-					req, err := timber.ReadMessage(conn)
+					h, req, err := timber.ReadFrame(conn)
 					if err != nil {
 						return
 					}
@@ -74,7 +74,7 @@ func fakeCluster(t *testing.T) string {
 					if b, ok := resp.(*timber.ReadBatch); ok && len(b.Records) == 0 {
 						time.Sleep(10 * time.Millisecond)
 					}
-					if resp == nil || timber.WriteMessage(conn, resp) != nil {
+					if resp == nil || timber.WriteFrame(conn, timber.Header{ID: h.ID}, resp) != nil {
 						return
 					}
 				}

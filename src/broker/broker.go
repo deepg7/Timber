@@ -130,14 +130,26 @@ func (b *Broker) Serve(l net.Listener) error {
 }
 
 // serveConn handles one connection: read a message, handle it, reply.
-// Any error — a broken frame, a refused request, a failed write — closes
+// Any error (a broken frame, a refused request, a failed write) closes
 // the connection, because there is nothing safe to reply with.
+//
+// A sender numbers its requests on each connection, so a request whose ID
+// is not above the last one handled is a copy the link duplicated, or one
+// it delayed past a later request. Handling it could store a record twice,
+// so it is skipped. Requests without an ID are never skipped.
 func (b *Broker) serveConn(conn net.Conn) {
 	defer conn.Close()
+	var last uint64 // the highest request ID handled on conn
 	for {
-		msg, err := timber.ReadMessage(conn)
+		h, msg, err := timber.ReadFrame(conn)
 		if err != nil {
 			return
+		}
+		if h.ID != 0 {
+			if h.ID <= last {
+				continue
+			}
+			last = h.ID
 		}
 		reply, err := b.handle(msg)
 		if err != nil {
@@ -146,10 +158,21 @@ func (b *Broker) serveConn(conn net.Conn) {
 		if reply == nil {
 			continue // Commit and fenced Append get no reply
 		}
-		if err := timber.WriteMessage(conn, reply); err != nil {
+		if err := b.reply(conn, h, reply); err != nil {
 			return
 		}
 	}
+}
+
+// reply answers the request with header h. The reply carries the request's
+// ID, and goes through the fault rules for the link back to the sender
+// when the request names its sender and the broker has a rules file.
+func (b *Broker) reply(conn net.Conn, h timber.Header, msg timber.Message) error {
+	rh := timber.Header{ID: h.ID}
+	if b.faults == nil || h.From == "" {
+		return timber.WriteFrame(conn, rh, msg)
+	}
+	return b.faults.SendFrame(conn, h.From, rh, msg)
 }
 
 // handle routes one request to its handler.
