@@ -6,10 +6,12 @@
 // shared fault-rules file inside a run dir, starts each broker, and waits
 // until each accepts connections. Kill, Restart, Freeze, Thaw, TearTail,
 // SetLink and Heal inject the faults; FinalLogs heals everything, waits
-// for the logs to agree, stops the cluster and returns the logs.
+// for the logs to agree, stops the cluster and returns the logs. While a
+// workload runs, every fault and every heal is recorded in its history.
 //
-// The seed drives TearTail's torn-tail length and the brokers' fault-rule
-// draws, so a failing run can be replayed with the same seed. A failed
+// The seed drives TearTail's torn-tail length, the brokers' fault-rule
+// draws and the workload's choices, so a failing run can be replayed with
+// the same seed. A failed
 // test keeps its run dir (broker logs, data dirs, rules) and prints where
 // it is; a passing one is deleted.
 package harness
@@ -31,6 +33,7 @@ import (
 
 	"p3/client"
 	"p3/faultnet"
+	"p3/history"
 	"p3/storage"
 	"p3/timber"
 )
@@ -58,7 +61,14 @@ type Harness struct {
 	cmds    []*exec.Cmd // nil while a broker is stopped
 	logF    []*os.File
 	stopped []bool
+
+	// rec is the running workload's history, which fault events go into
+	// too. nil when no workload is running.
+	rec *history.Recorder
 }
+
+// fixedLeader is the broker every broker is told leads.
+const fixedLeader = 0
 
 // Start builds the broker binary and starts n brokers as processes. Broker
 // 0 is the fixed leader. It fails the test if any broker does not accept
@@ -144,7 +154,7 @@ func (h *Harness) start(i int, rulesPath string) {
 	cmd := exec.Command(h.bin,
 		"-id", fmt.Sprint(i),
 		"-peers", strings.Join(h.peers, ","),
-		"-leader", "0",
+		"-leader", fmt.Sprint(fixedLeader),
 		"-data", filepath.Join(h.dir, "data", fmt.Sprintf("b%d", i)),
 		"-poll-timeout", pollTimeout.String(),
 		"-faults", rulesPath,
@@ -213,6 +223,7 @@ func (h *Harness) Kill(i int) {
 	if h.cmds[i] == nil {
 		return
 	}
+	h.fault("kill", fmt.Sprintf("b%d", i), false, i == fixedLeader)
 	h.cmds[i].Process.Kill() // SIGKILL
 	h.cmds[i].Wait()         // reap it
 	h.cmds[i] = nil
@@ -224,11 +235,13 @@ func (h *Harness) Restart(i int) {
 	h.t.Helper()
 	h.start(i, filepath.Join(h.dir, "rules.json"))
 	h.waitDial(i, h.peers[i], 5*time.Second)
+	h.fault("kill", fmt.Sprintf("b%d", i), true, false)
 }
 
 // Freeze pauses broker i with SIGSTOP; it answers nothing until Thaw.
 func (h *Harness) Freeze(i int) {
 	h.t.Helper()
+	h.fault("freeze", fmt.Sprintf("b%d", i), false, i == fixedLeader)
 	if err := h.cmds[i].Process.Signal(syscall.SIGSTOP); err != nil {
 		h.t.Fatalf("freeze broker %d: %v", i, err)
 	}
@@ -240,6 +253,7 @@ func (h *Harness) Thaw(i int) {
 	if err := h.cmds[i].Process.Signal(syscall.SIGCONT); err != nil {
 		h.t.Fatalf("thaw broker %d: %v", i, err)
 	}
+	h.fault("freeze", fmt.Sprintf("b%d", i), true, false)
 }
 
 // TearTail appends the first k bytes of a valid frame to broker i's log,
@@ -279,15 +293,31 @@ func (h *Harness) TearTail(i int) {
 // rules file, so it takes effect within about 100 ms.
 func (h *Harness) SetLink(from, to int, rule faultnet.RuleJSON) {
 	h.t.Helper()
-	h.rules[fmt.Sprintf("b%d->b%d", from, to)] = rule
+	link := fmt.Sprintf("b%d->b%d", from, to)
+	h.fault("link", link, false, false)
+	h.rules[link] = rule
 	h.writeRules()
 }
 
 // Heal clears every fault rule.
 func (h *Harness) Heal() {
 	h.t.Helper()
+	healed := h.rules
 	h.rules = map[string]faultnet.RuleJSON{}
 	h.writeRules()
+	for link := range healed {
+		h.fault("link", link, true, false)
+	}
+}
+
+// fault adds a fault event to the running workload's history, if there is
+// one. A fault is recorded just before it starts and just after it heals,
+// so its window in the history covers all of it.
+func (h *Harness) fault(kind, target string, healed, leader bool) {
+	if h.rec == nil {
+		return
+	}
+	h.record(h.rec, history.Event{Proc: "harness", Op: history.Fault, Kind: kind, Target: target, Healed: healed, Leader: leader})
 }
 
 // FinalLogs heals all faults, then polls every data dir until all logs

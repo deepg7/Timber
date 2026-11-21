@@ -2,13 +2,20 @@
 // takes the run's history (what every client did) and each broker's log at
 // the end of the run, and reports every way they break a property.
 //
-// It checks six properties: agreement, order without gaps, durability, no
-// vanishing records, real-time order, and no invented records.
+// Check covers seven properties: agreement, order without gaps,
+// durability, no vanishing records, real-time order, no invented records,
+// and resume without gaps. CheckProgress covers the two time limits on
+// progress: how soon readers get new records, and how soon publishes are
+// acknowledged again after the leader fails.
 package checker
 
 import (
 	"bytes"
 	"fmt"
+	"maps"
+	"slices"
+	"sort"
+	"time"
 
 	"p3/history"
 	"p3/timber"
@@ -16,13 +23,16 @@ import (
 
 // Violation is one way a run broke the specification.
 type Violation struct {
-	Property string // "agreement", "order", "durability", "no vanishing records", "real-time order" or "no invented records"
+	// Property is one of "agreement", "order", "durability", "no vanishing
+	// records", "real-time order", "no invented records", "resume without
+	// gaps", "delivery time" or "recovery time".
+	Property string
 	Detail   string
 }
 
 func (v Violation) String() string { return v.Property + ": " + v.Detail }
 
-// Check returns every violation of the six properties in a run.
+// Check returns every violation of the seven properties in a run.
 //
 // events is the run's history, in time order. logs holds each broker's
 // log, read after all faults have healed and every broker has caught up;
@@ -36,6 +46,37 @@ func Check(events []history.Event, logs [][]timber.Record) []Violation {
 	vs = append(vs, checkVanishing(events, logs)...)
 	vs = append(vs, checkRealTime(events, logs)...)
 	vs = append(vs, checkInvented(events, logs)...)
+	vs = append(vs, checkResume(events)...)
+	return vs
+}
+
+// Limits are the time limits CheckProgress holds a run to. A zero field
+// skips its check.
+type Limits struct {
+	// Delivery bounds the 99th percentile of the time from a record's
+	// acknowledgement until each reader reading its topic receives it.
+	// Records acknowledged during a fault, or within Delivery before one,
+	// are left out. It only makes sense for a run at a steady, moderate
+	// load.
+	Delivery time.Duration
+
+	// Recovery bounds the time from the leader being killed or frozen
+	// until the next publish is acknowledged. If the controller was down
+	// in that time, it counts from the controller's return instead.
+	Recovery time.Duration
+}
+
+// CheckProgress returns every way a run broke the time limits in l.
+// events must include the harness's fault events.
+func CheckProgress(events []history.Event, l Limits) []Violation {
+	faults := faultWindows(events)
+	var vs []Violation
+	if l.Delivery > 0 {
+		vs = append(vs, checkDelivery(events, l.Delivery, faults)...)
+	}
+	if l.Recovery > 0 {
+		vs = append(vs, checkRecovery(events, l.Recovery, faults)...)
+	}
 	return vs
 }
 
@@ -338,6 +379,182 @@ func checkInvented(events []history.Event, logs [][]timber.Record) []Violation {
 				vs = append(vs, Violation{"no invented records", fmt.Sprintf("broker %d holds a second copy, %s, of a record that was never resent",
 					i, describe(r))})
 			}
+		}
+	}
+	return vs
+}
+
+// checkResume checks resume without gaps: a reader that restarts loads
+// exactly the positions it last saved, so it goes on right after the
+// records it had saved, skipping none and repeating none before them. The
+// order check then holds its reads to those positions. A reader that
+// restarts before it ever saved is not checked.
+func checkResume(events []history.Event) []Violation {
+	var vs []Violation
+	saved := map[string]map[string]uint64{} // reader → its last saved positions
+	for _, e := range events {
+		switch e.Op {
+		case history.Save:
+			saved[e.Proc] = e.Positions
+		case history.Restart:
+			if want, ok := saved[e.Proc]; ok && !maps.Equal(e.Positions, want) {
+				vs = append(vs, Violation{"resume without gaps", fmt.Sprintf("%s saved %v but resumed from %v",
+					e.Proc, want, e.Positions)})
+			}
+		}
+	}
+	return vs
+}
+
+// window is the time one fault was in effect. end is zero if it was
+// never healed.
+type window struct {
+	kind, target string
+	leader       bool
+	start, end   time.Time
+}
+
+// overlaps reports whether w was in effect at any time from from to to.
+func (w window) overlaps(from, to time.Time) bool {
+	return w.start.Before(to) && (w.end.IsZero() || w.end.After(from))
+}
+
+// faultWindows pairs each fault event with the event that healed it.
+func faultWindows(events []history.Event) []window {
+	var ws []window
+	open := map[[2]string]int{} // kind and target → index in ws, while in effect
+	for _, e := range events {
+		if e.Op != history.Fault {
+			continue
+		}
+		k := [2]string{e.Kind, e.Target}
+		i, inEffect := open[k]
+		switch {
+		case !e.Healed && !inEffect:
+			open[k] = len(ws)
+			ws = append(ws, window{kind: e.Kind, target: e.Target, leader: e.Leader, start: e.Time})
+		case e.Healed && inEffect:
+			ws[i].end = e.Time
+			delete(open, k)
+		}
+	}
+	return ws
+}
+
+// checkDelivery checks the delivery time limit. A reader is expected to
+// receive every acknowledged record in a topic it reads, from the first
+// number it asked for on; its delay for a record is the time from the
+// acknowledgement to the first read that returned it. A record it never
+// received counts with the delay up to the end of the run.
+func checkDelivery(events []history.Event, limit time.Duration, faults []window) []Violation {
+	acked := map[uint64]history.Event{}      // global position → its publish's OK event
+	from := map[string]map[string]uint64{}   // reader → topic → first number asked for
+	got := map[string]map[uint64]time.Time{} // reader → global position → first received
+	var end time.Time
+	for _, e := range events {
+		end = e.Time
+		switch {
+		case e.Op == history.Publish && e.Phase == history.OK:
+			acked[e.GlobalPos] = e
+		case e.Op == history.Read && e.Phase == history.Invoke:
+			if from[e.Proc] == nil {
+				from[e.Proc] = map[string]uint64{}
+			}
+			for topic, n := range e.Positions {
+				if _, ok := from[e.Proc][topic]; !ok {
+					from[e.Proc][topic] = n
+				}
+			}
+		case e.Op == history.Read && e.Phase == history.OK:
+			if got[e.Proc] == nil {
+				got[e.Proc] = map[uint64]time.Time{}
+			}
+			for _, r := range e.Records {
+				if _, ok := got[e.Proc][r.GlobalPos]; !ok {
+					got[e.Proc][r.GlobalPos] = e.Time
+				}
+			}
+		}
+	}
+
+	var delays []time.Duration
+	for reader, start := range from {
+		for pos, a := range acked {
+			first, reads := start[a.Topic]
+			if !reads || a.TopicNum < first {
+				continue
+			}
+			if slices.ContainsFunc(faults, func(w window) bool { return w.overlaps(a.Time, a.Time.Add(limit)) }) {
+				continue
+			}
+			if at, ok := got[reader][pos]; ok {
+				delays = append(delays, at.Sub(a.Time))
+			} else if end.Sub(a.Time) > limit {
+				delays = append(delays, end.Sub(a.Time))
+			}
+		}
+	}
+	if len(delays) == 0 {
+		return nil
+	}
+	slices.Sort(delays)
+	p99 := delays[(len(delays)*99+99)/100-1]
+	if p99 <= limit {
+		return nil
+	}
+	return []Violation{{"delivery time", fmt.Sprintf("the 99th percentile of %d deliveries took %v, over the %v limit",
+		len(delays), p99, limit)}}
+}
+
+// checkRecovery checks the recovery time limit after each time the
+// leader was killed or frozen.
+func checkRecovery(events []history.Event, limit time.Duration, faults []window) []Violation {
+	var acks []time.Time
+	var end time.Time
+	for _, e := range events {
+		end = e.Time
+		if e.Op == history.Publish && e.Phase == history.OK {
+			acks = append(acks, e.Time)
+		}
+	}
+
+	var vs []Violation
+	for _, w := range faults {
+		if !w.leader || (w.kind != "kill" && w.kind != "freeze") {
+			continue
+		}
+		start := w.start
+		i := sort.Search(len(acks), func(i int) bool { return acks[i].After(start) })
+		next, acked := end, i < len(acks)
+		if acked {
+			next = acks[i]
+		}
+		// With the controller down too, no new leader can be named until
+		// it is back, so the time counts from its return.
+		skip := false
+		for _, c := range faults {
+			if c.target != "c" || (c.kind != "kill" && c.kind != "freeze") || !c.overlaps(start, next) {
+				continue
+			}
+			if c.end.IsZero() {
+				skip = true // never back, so nothing to measure
+				break
+			}
+			if c.end.After(start) {
+				start = c.end
+			}
+		}
+		if skip {
+			continue
+		}
+		took := next.Sub(start)
+		switch {
+		case acked && took > limit:
+			vs = append(vs, Violation{"recovery time", fmt.Sprintf("after the %s of leader %s, the next publish was acknowledged %v later, over the %v limit",
+				w.kind, w.target, took, limit)})
+		case !acked && took > limit:
+			vs = append(vs, Violation{"recovery time", fmt.Sprintf("after the %s of leader %s, no publish was acknowledged in the %v left in the run, over the %v limit",
+				w.kind, w.target, took, limit)})
 		}
 	}
 	return vs

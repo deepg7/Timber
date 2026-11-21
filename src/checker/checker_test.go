@@ -1,7 +1,9 @@
 package checker
 
 import (
+	"fmt"
 	"testing"
+	"time"
 
 	"p3/history"
 	"p3/timber"
@@ -70,6 +72,16 @@ func read(proc string, from map[string]uint64, got ...timber.Record) []history.E
 
 func restart(proc string) []history.Event {
 	return []history.Event{{Proc: proc, Op: history.Restart}}
+}
+
+// saved returns a reader's event for saving positions p.
+func saved(proc string, p map[string]uint64) []history.Event {
+	return []history.Event{{Proc: proc, Op: history.Save, Positions: p}}
+}
+
+// resumed returns a reader's event for restarting with positions p loaded.
+func resumed(proc string, p map[string]uint64) []history.Event {
+	return []history.Event{{Proc: proc, Op: history.Restart, Positions: p}}
 }
 
 func run(parts ...[]history.Event) []history.Event {
@@ -242,6 +254,38 @@ func TestCheck(t *testing.T) {
 			name: "a new leader's epoch record is not a client's",
 			logs: [][]timber.Record{{{Topic: epochTopic, Data: []byte("2"), PublisherID: "broker-1", Seq: 2}}},
 		},
+
+		// Resume without gaps.
+		{
+			name: "a reader resumes where it saved, rereading what it had not saved",
+			events: run(
+				read("reader-1", pos{"orders": 0}, o0),
+				saved("reader-1", pos{"orders": 1}),
+				read("reader-1", pos{"orders": 1}, o1, o2),
+				resumed("reader-1", pos{"orders": 1}),
+				read("reader-1", pos{"orders": 1}, o1, o2),
+			),
+		},
+		{
+			name: "a resume that skips a record",
+			events: run(
+				read("reader-1", pos{"orders": 0}, o0),
+				saved("reader-1", pos{"orders": 1}),
+				resumed("reader-1", pos{"orders": 2}),
+				read("reader-1", pos{"orders": 2}, o2),
+			),
+			want: "resume without gaps",
+		},
+		{
+			name: "a resume that goes back before what it saved",
+			events: run(
+				read("reader-1", pos{"orders": 0}, o0, o1),
+				saved("reader-1", pos{"orders": 2}),
+				resumed("reader-1", pos{"orders": 0}),
+				read("reader-1", pos{"orders": 0}, o0),
+			),
+			want: "resume without gaps",
+		},
 	}
 
 	for _, tc := range cases {
@@ -259,6 +303,142 @@ func TestCheck(t *testing.T) {
 			for _, v := range vs {
 				if v.Property != tc.want {
 					t.Errorf("violation of the wrong property: %v", v)
+				}
+			}
+		})
+	}
+}
+
+// runStart is when every timed test run below begins.
+var runStart = time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+
+// at returns events with their times set to offset after runStart.
+func at(offset time.Duration, events ...history.Event) []history.Event {
+	for i := range events {
+		events[i].Time = runStart.Add(offset)
+	}
+	return events
+}
+
+func fault(kind, target string, leader bool) history.Event {
+	return history.Event{Proc: "harness", Op: history.Fault, Kind: kind, Target: target, Leader: leader}
+}
+
+func healed(kind, target string) history.Event {
+	return history.Event{Proc: "harness", Op: history.Fault, Kind: kind, Target: target, Healed: true}
+}
+
+// deliveries returns a run of n records in orders, each read by reader-1
+// 5 ms after its ack, except the last late ones, read 300 ms after.
+func deliveries(n, late int) []history.Event {
+	events := at(0, read("reader-1", pos{"orders": 0})[0])
+	for k := range n {
+		r := rec("orders", uint64(k), uint64(k), fmt.Sprint(k))
+		ackAt := time.Duration(k) * 10 * time.Millisecond
+		delay := 5 * time.Millisecond
+		if k >= n-late {
+			delay = 300 * time.Millisecond
+		}
+		events = run(events, at(ackAt, published("pub-1", r)...), at(ackAt+delay, read("reader-1", nil, r)[1]))
+	}
+	return events
+}
+
+func TestCheckProgress(t *testing.T) {
+	ms, s := time.Millisecond, time.Second
+	waiting := at(-s, read("reader-1", pos{"orders": 0})[0]) // reader-1 asks for orders from #0
+	limits := Limits{Delivery: 100 * ms, Recovery: 6 * s}
+	cases := []struct {
+		name   string
+		events []history.Event
+		want   string // the only limit that must be broken; "" for none
+	}{
+		// Delivery time.
+		{
+			name:   "delivered in time",
+			events: run(waiting, at(0, published("pub-1", o0)...), at(20*ms, read("reader-1", nil, o0)[1])),
+		},
+		{
+			name:   "delivered late",
+			events: run(waiting, at(0, published("pub-1", o0)...), at(300*ms, read("reader-1", nil, o0)[1])),
+			want:   "delivery time",
+		},
+		{
+			name: "delivered late during a fault",
+			events: run(
+				waiting,
+				at(-10*ms, fault("kill", "b1", false)),
+				at(0, published("pub-1", o0)...),
+				at(300*ms, read("reader-1", nil, o0)[1]),
+				at(500*ms, healed("kill", "b1")),
+			),
+		},
+		{
+			name:   "never delivered while the run went on",
+			events: run(waiting, at(0, published("pub-1", o0)...), at(s, published("pub-1", p0)...)),
+			want:   "delivery time",
+		},
+		{
+			name:   "a reader that started after a record need not get it",
+			events: run(at(-s, read("reader-1", pos{"orders": 1})[0]), at(0, published("pub-1", o0)...), at(s, published("pub-1", p0)...)),
+		},
+		{name: "one late delivery in a hundred is within the 99th percentile", events: deliveries(100, 1)},
+		{name: "two late deliveries in a hundred are not", events: deliveries(100, 2), want: "delivery time"},
+
+		// Recovery time.
+		{
+			name:   "acknowledged again in time after the leader is killed",
+			events: run(at(0, fault("kill", "b0", true)), at(3*s, published("pub-1", o0)...)),
+		},
+		{
+			name:   "acknowledged again too late",
+			events: run(at(0, fault("kill", "b0", true)), at(7*s, published("pub-1", o0)...)),
+			want:   "recovery time",
+		},
+		{
+			name:   "a frozen leader counts too",
+			events: run(at(0, fault("freeze", "b0", true)), at(7*s, published("pub-1", o0)...)),
+			want:   "recovery time",
+		},
+		{
+			name:   "never acknowledged again while the run went on",
+			events: run(at(0, fault("kill", "b0", true)), at(10*s, read("reader-1", pos{"orders": 0})[0])),
+			want:   "recovery time",
+		},
+		{
+			name:   "the run ended too soon to tell",
+			events: run(at(0, fault("kill", "b0", true)), at(2*s, read("reader-1", pos{"orders": 0})[0])),
+		},
+		{
+			name: "with the controller down too, the time counts from its return",
+			events: run(
+				at(-s, fault("kill", "c", false)),
+				at(0, fault("kill", "b0", true)),
+				at(5*s, healed("kill", "c")),
+				at(9*s, published("pub-1", o0)...),
+			),
+		},
+		{
+			name:   "a follower's crash is not the leader's",
+			events: run(at(0, fault("kill", "b1", false)), at(9*s, published("pub-1", o0)...)),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := CheckProgress(tc.events, limits)
+			if tc.want == "" {
+				for _, v := range vs {
+					t.Errorf("unexpected violation: %v", v)
+				}
+				return
+			}
+			if len(vs) == 0 {
+				t.Fatalf("no violation found, want %s", tc.want)
+			}
+			for _, v := range vs {
+				if v.Property != tc.want {
+					t.Errorf("violation of the wrong limit: %v", v)
 				}
 			}
 		})
