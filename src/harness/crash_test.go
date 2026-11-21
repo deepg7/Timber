@@ -1,7 +1,7 @@
 package harness
 
 // Crash fault tests: a write torn by a crash, and every broker crashing at
-// once. Like the other Sprint 1 fault tests, each one runs the workload,
+// once. Like the other fault tests, each one runs the workload,
 // injects its fault, and checks the run with checkRun.
 
 import (
