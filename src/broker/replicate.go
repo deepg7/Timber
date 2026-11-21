@@ -8,11 +8,16 @@
 // when the commit index moves and at least every 100 ms, so a lost Commit
 // is repaired by the next tick.
 //
-// Catch-up is self-correcting with no repair logic: the follower always
-// acks its full stored count, the leader resends from wherever the
-// follower reports being, and the follower skips what it already has.
-// With a fixed leader there is no divergence to repair: the leader fsyncs
-// before it sends, so no follower ever holds a record the leader lacks.
+// Catch-up and repair are one rule: the leader resends from wherever the
+// follower last verified, and the follower checks every batch against its
+// log before storing any of it. A batch that starts past its end, or
+// whose PrevEpoch is not the epoch of the record before it, is refused
+// with UpTo naming where to resend from — the follower's commit point
+// when PrevEpoch disagrees, since everything before it is committed and
+// every later leader holds it too. Inside a batch that lines up, the
+// first overlapping position with another epoch is where an old leader's
+// tail begins: the follower truncates its log there and stores the rest.
+// The follower acks only what it checked, never its full count.
 package broker
 
 import (
@@ -24,7 +29,6 @@ import (
 )
 
 const (
-	epoch          = 1 // the leader is fixed, so the epoch never changes
 	ackTimeout     = 500 * time.Millisecond
 	commitInterval = 100 * time.Millisecond
 	dialRetry      = 100 * time.Millisecond
@@ -80,7 +84,7 @@ func (b *Broker) replicateConn(i int, conn net.Conn) error {
 				return
 			}
 			ack, ok := msg.(*timber.AppendAck)
-			if !ok || ack.Epoch != epoch {
+			if !ok || ack.Epoch != b.curEpoch() {
 				errs <- fmt.Errorf("broker: follower %d sent %T", i, msg)
 				return
 			}
@@ -96,9 +100,9 @@ func (b *Broker) replicateConn(i int, conn net.Conn) error {
 	defer ticker.Stop()
 
 	for {
-		recs := b.recordsSince(acked)
+		recs, prev := b.recordsSince(acked)
 		if len(recs) > 0 {
-			if err := b.send(conn, fmt.Sprintf("b%d", i), &timber.Append{Epoch: epoch, Records: recs}); err != nil {
+			if err := b.send(conn, fmt.Sprintf("b%d", i), &timber.Append{Epoch: b.curEpoch(), PrevEpoch: prev, Records: recs}); err != nil {
 				return err
 			}
 			select {
@@ -131,21 +135,29 @@ func (b *Broker) replicateConn(i int, conn net.Conn) error {
 		case <-commitCh:
 		case <-ticker.C:
 		}
-		if err := b.send(conn, fmt.Sprintf("b%d", i), &timber.Commit{Epoch: epoch, UpTo: b.commitNow()}); err != nil {
+		if err := b.send(conn, fmt.Sprintf("b%d", i), &timber.Commit{Epoch: b.curEpoch(), UpTo: b.commitNow()}); err != nil {
 			return err
 		}
 	}
 }
 
 // recordsSince returns the records after global position from, capped at
-// about 1 MB, or nil when the follower is current. Called with no lock
-// held; it takes mu for the whole read.
-func (b *Broker) recordsSince(from uint64) []timber.Record {
+// about 1 MB, or nil when the follower is current, plus the epoch of the
+// record before them (0 when the batch starts the log), which goes in the
+// Append's PrevEpoch. Called with no lock held; it takes mu for the whole
+// read.
+func (b *Broker) recordsSince(from uint64) ([]timber.Record, uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	total := b.log.Len()
 	if from >= total {
-		return nil
+		return nil, 0
+	}
+	var prev uint64
+	if from > 0 {
+		if rec, err := b.log.Get(from - 1); err == nil {
+			prev = rec.Epoch
+		}
 	}
 	var recs []timber.Record
 	size := 0
@@ -160,7 +172,14 @@ func (b *Broker) recordsSince(from uint64) []timber.Record {
 		}
 		recs = append(recs, rec)
 	}
-	return recs
+	return recs, prev
+}
+
+// curEpoch returns the broker's adopted epoch.
+func (b *Broker) curEpoch() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.epoch
 }
 
 // setStored records the follower's last acked count and recomputes the
@@ -186,46 +205,118 @@ func (b *Broker) commitNow() uint64 {
 	return b.commit
 }
 
-// append stores what the leader pushed that we lack, then always reports
-// the broker's full stored count — which is how the leader learns where a
-// restarted or wiped follower really is. A batch starting past our log
-// would leave a gap, so we store nothing and still ack our count. With a
-// fixed leader no log diverges (the leader fsyncs before it sends), so
-// there is nothing to repair.
+// append checks the leader's batch against our log before storing any of
+// it, and acks only what it verified — never our full count, since a tail
+// left by an old leader may differ. A batch that starts past our end is
+// refused with UpTo: our end, so the leader resends from there. A batch
+// whose PrevEpoch is not the epoch of our record just before it is
+// refused with UpTo: our commit point — everything before it is
+// committed, so every later leader holds those records and can resend
+// from there. Inside a batch that lines up, the first overlapping
+// position whose epoch differs is where an old leader's tail begins: the
+// log is truncated there and the rest of the batch stored.
+//
+// An Append from another epoch is refused with our epoch: a lower one
+// tells a replaced leader it is deposed at once, a higher one tells an
+// over-eager leader we have not fenced yet — only the controller's
+// heartbeat raises the epoch.
 func (b *Broker) append(m *timber.Append) (timber.Message, error) {
-	if m.Epoch != epoch {
-		return nil, nil // fenced: an old leader's Appends are ignored, no reply
-	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if m.Epoch != b.epoch {
+		return &timber.AppendAck{Epoch: b.epoch, UpTo: 0, Match: false}, nil
+	}
 	have := b.log.Len()
-	if n := len(m.Records); n > 0 {
-		first := m.Records[0].GlobalPos
-		skip := uint64(0)
-		if first < have {
-			skip = have - first
+	if len(m.Records) == 0 {
+		return &timber.AppendAck{Epoch: b.epoch, UpTo: have, Match: false}, nil
+	}
+	first := m.Records[0].GlobalPos
+	if first > have {
+		// A gap: nothing to compare against, nothing to store.
+		return &timber.AppendAck{Epoch: b.epoch, UpTo: have, Match: false}, nil
+	}
+	var prev uint64
+	if first > 0 {
+		rec, err := b.log.Get(first - 1)
+		if err != nil {
+			return nil, err
 		}
-		if first <= have && skip < uint64(n) {
-			if err := b.log.Append(m.Records[skip:]); err != nil {
-				b.mu.Unlock()
-				return nil, err // storage latched the error; close the connection
+		prev = rec.Epoch
+	}
+	if prev != m.PrevEpoch {
+		// Our record before the batch is not the leader's: resending from
+		// the commit point is safe, everything before it is committed and
+		// every later leader holds it.
+		return &timber.AppendAck{Epoch: b.epoch, UpTo: min(b.commit, have), Match: false}, nil
+	}
+	// Compare only the positions both logs have: a stale resend hint can
+	// make the batch end before our log does, and positions past the
+	// batch are checked by the batches that cover them.
+	for pos := first; pos < min(have, first+uint64(len(m.Records))); pos++ {
+		rec, err := b.log.Get(pos)
+		if err != nil {
+			return nil, err
+		}
+		if rec.Epoch != m.Records[pos-first].Epoch {
+			// This tail is a deposed leader's: drop it and store the
+			// leader's rest of the batch.
+			if err := b.log.TruncateFrom(pos); err != nil {
+				return nil, err
 			}
+			have = pos
+			break
 		}
 	}
-	n := b.log.Len()
-	b.mu.Unlock()
-	return &timber.AppendAck{Epoch: epoch, UpTo: n}, nil
+	if first+uint64(len(m.Records)) > have {
+		if err := b.log.Append(m.Records[have-first:]); err != nil {
+			return nil, err
+		}
+	}
+	return &timber.AppendAck{Epoch: b.epoch, UpTo: first + uint64(len(m.Records)), Match: true}, nil
 }
 
-// applyCommit records the leader's commit index. Followers do not serve
-// reads, so for now this is only remembered.
+// applyCommit records the leader's commit index. A Commit from another
+// epoch is refused like an Append: since Commit has no reply, the
+// broker's epoch rides an AppendAck, which the sender's reader will see
+// as an error and answer with a reconnect. Followers do not serve reads
+// yet, so the commit index is only remembered.
 func (b *Broker) applyCommit(m *timber.Commit) (timber.Message, error) {
-	if m.Epoch != epoch {
-		return nil, nil // fenced, no reply
-	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if m.Epoch != b.epoch {
+		return &timber.AppendAck{Epoch: b.epoch, UpTo: 0, Match: false}, nil
+	}
 	if m.UpTo > b.commit {
 		b.commit = m.UpTo
 	}
-	b.mu.Unlock()
 	return nil, nil
+}
+
+// heartbeat adopts the controller's epoch — saving it to disk before
+// acting on it — records the leader it names, and replies with the state
+// the controller's selection compares: the broker's epoch and view of the
+// leader, its log length, and the epoch of its last record (0 for an
+// empty log). A lower epoch is refused outright: an epoch already acted
+// on is never given up for an old heartbeat.
+func (b *Broker) heartbeat(m *timber.Heartbeat) (timber.Message, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if m.Epoch > b.epoch {
+		if err := b.log.SaveEpoch(m.Epoch); err != nil {
+			return nil, err // unsaved, so not acted on; the controller retries
+		}
+		b.epoch = m.Epoch
+	}
+	if m.Epoch == b.epoch {
+		b.hbLeader = m.Leader
+	}
+	var lastEpoch uint64
+	if n := b.log.Len(); n > 0 {
+		rec, err := b.log.Get(n - 1)
+		if err != nil {
+			return nil, err
+		}
+		lastEpoch = rec.Epoch
+	}
+	return &timber.Status{Epoch: b.epoch, Leader: b.hbLeader, Len: b.log.Len(), LastEpoch: lastEpoch}, nil
 }
