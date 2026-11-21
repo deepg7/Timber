@@ -134,6 +134,61 @@ func TestAppendRejectsWrongNumbers(t *testing.T) {
 	}
 }
 
+func TestTruncateFrom(t *testing.T) {
+	dir := t.TempDir()
+	l := mustOpen(t, dir)
+	mustAppend(t, l, sample()...) // orders#0 @0, payments#0 @1, orders#1 @2
+	end := l.offsets[1]
+
+	if err := l.TruncateFrom(3); err != nil || l.Len() != 3 {
+		t.Fatalf("truncate at the end: len=%d, %v; want 3, nil", l.Len(), err)
+	}
+	if err := l.TruncateFrom(1); err != nil {
+		t.Fatal(err)
+	}
+	if l.Len() != 1 || l.TopicLen("orders") != 1 || l.TopicLen("payments") != 0 || fileSize(t, dir) != end {
+		t.Fatalf("after truncate: len=%d orders=%d payments=%d size=%d; want 1 1 0 %d",
+			l.Len(), l.TopicLen("orders"), l.TopicLen("payments"), fileSize(t, dir), end)
+	}
+	next := rec(1, "orders", 1, "d") // numbering continues from the shorter log
+	mustAppend(t, l, next)
+	l.Close()
+
+	l = mustOpen(t, dir)
+	defer l.Close()
+	want := []timber.Record{sample()[0], next}
+	if got := contents(t, l); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after reopen:\n got %+v\nwant %+v", got, want)
+	}
+	if l.TopicLen("orders") != 2 || l.TopicLen("payments") != 0 {
+		t.Errorf("after reopen: orders=%d payments=%d; want 2 0", l.TopicLen("orders"), l.TopicLen("payments"))
+	}
+
+	if err := l.TruncateFrom(0); err != nil || l.Len() != 0 || fileSize(t, dir) != 0 {
+		t.Fatalf("truncate all: len=%d size=%d, %v", l.Len(), fileSize(t, dir), err)
+	}
+	mustAppend(t, l, rec(0, "payments", 0, "e"))
+}
+
+func TestSavedEpoch(t *testing.T) {
+	dir := t.TempDir()
+	l := mustOpen(t, dir)
+	if l.Epoch() != 0 {
+		t.Fatalf("new log: epoch %d, want 0", l.Epoch())
+	}
+	for _, e := range []uint64{3, 7} {
+		if err := l.SaveEpoch(e); err != nil {
+			t.Fatal(err)
+		}
+		l.Close()
+		l = mustOpen(t, dir)
+		if l.Epoch() != e {
+			t.Fatalf("after reopen: epoch %d, want %d", l.Epoch(), e)
+		}
+	}
+	l.Close()
+}
+
 // TestTornTail cuts the last record's frame at every byte, as a crash in
 // the middle of a write would.
 func TestTornTail(t *testing.T) {

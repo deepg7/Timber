@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"p3/client"
+	"p3/controller"
 	"p3/faultnet"
 	"p3/storage"
 	"p3/timber"
@@ -55,6 +56,51 @@ func TestKillRestart(t *testing.T) {
 	if len(logs[0]) != 3 {
 		t.Fatalf("leader log has %d records, want 3", len(logs[0]))
 	}
+}
+
+// TestControllerKillFreeze kills, restarts, freezes and thaws the
+// controller under the workload. The cluster must not notice, and the
+// restarted controller must carry on from what it saved: the same leader
+// if it had named one, or else the next epoch.
+func TestControllerKillFreeze(t *testing.T) {
+	h := Start(t, 3, 5)
+	stop := h.StartWorkload()
+
+	dir := filepath.Join(h.dir, "data", "c")
+	waitSaved := func(what string, ok func(epoch uint64, leader int) bool) (uint64, int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			epoch, leader, err := controller.Saved(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok(epoch, leader) {
+				return epoch, leader
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("controller saved epoch %d, leader %d; want %s", epoch, leader, what)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+
+	epoch, leader := waitSaved("an epoch", func(e uint64, _ int) bool { return e > 0 })
+	h.Kill(Controller)
+	h.Restart(Controller)
+	if leader == timber.NoLeader {
+		epoch++
+	}
+	waitSaved(fmt.Sprintf("epoch %d, leader %d", epoch, leader), func(e uint64, l int) bool {
+		return e == epoch && l == leader
+	})
+
+	h.Freeze(Controller)
+	time.Sleep(500 * time.Millisecond)
+	h.Thaw(Controller)
+	time.Sleep(500 * time.Millisecond)
+
+	checkRun(t, stop(), h.FinalLogs(10*time.Second))
 }
 
 // TestFreezeThaw freezes the leader: a publish inside the freeze gets no

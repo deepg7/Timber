@@ -1,6 +1,7 @@
 // Package storage keeps a broker's copy of the log on disk: one
 // append-only file of checksummed records, plus in-memory indexes that are
-// rebuilt from the file every time it is opened.
+// rebuilt from the file every time it is opened. Next to the log it keeps
+// the broker's saved epoch in a small file of its own.
 //
 // Each record is stored as one frame:
 //
@@ -24,14 +25,18 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 
 	"p3/timber"
 )
 
 const (
-	logName    = "log" // the log file inside a broker's data directory
-	headerSize = 8     // length + checksum
+	logName    = "log"   // the log file inside a broker's data directory
+	epochName  = "epoch" // the saved epoch file, next to the log
+	headerSize = 8       // length + checksum
 )
 
 // Log is a broker's durable copy of the records. It is safe for concurrent
@@ -45,8 +50,15 @@ type Log struct {
 	// one fsync.
 	mu sync.RWMutex
 
-	// fileHandle is the log file. Records are only ever added at its end.
+	// dir is the data directory holding the log and epoch files.
+	dir string
+
+	// fileHandle is the log file. Records are added at its end, and only
+	// TruncateFrom removes them.
 	fileHandle *os.File
+
+	// epoch is the saved epoch, as last written by SaveEpoch.
+	epoch uint64
 
 	// size is the byte offset just past the last complete record. Append
 	// writes the next record there, and Get uses it as the end of the last
@@ -72,16 +84,20 @@ type Log struct {
 
 // Open opens the log in dir, creating dir and the log if needed. It reads
 // every record to rebuild the indexes and truncates a half-written last
-// record.
+// record. It also loads the saved epoch, which is 0 if none was saved.
 func Open(dir string) (*Log, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	epoch, err := loadEpoch(dir)
+	if err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(filepath.Join(dir, logName), os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	l := &Log{fileHandle: f, topics: map[string][]uint64{}}
+	l := &Log{dir: dir, fileHandle: f, epoch: epoch, topics: map[string][]uint64{}}
 	if err := l.recover(dir); err != nil {
 		f.Close()
 		return nil, err
@@ -180,6 +196,106 @@ func (l *Log) Append(recs []timber.Record) error {
 	}
 	l.size += int64(len(buf))
 	return nil
+}
+
+// TruncateFrom removes the records at global position pos and after, and
+// returns once the shorter log is on disk. Repair uses it to drop a tail
+// that differs from the leader's. A pos at or past the end removes
+// nothing. A failed truncate or fsync makes the log unusable, as in
+// Append.
+func (l *Log) TruncateFrom(pos uint64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.err != nil {
+		return l.err
+	}
+	if pos >= uint64(len(l.offsets)) {
+		return nil
+	}
+	size := l.offsets[pos]
+	if err := l.fileHandle.Truncate(size); err != nil {
+		l.err = fmt.Errorf("storage: truncate failed, log unusable until restart: %w", err)
+		return l.err
+	}
+	if err := l.fileHandle.Sync(); err != nil {
+		l.err = fmt.Errorf("storage: fsync failed, log unusable until restart: %w", err)
+		return l.err
+	}
+	l.size = size
+	l.offsets = l.offsets[:pos]
+	for topic, positions := range l.topics {
+		// positions is sorted, so everything from the first one at or past
+		// pos goes.
+		keep, _ := slices.BinarySearch(positions, pos)
+		l.topics[topic] = positions[:keep]
+	}
+	return nil
+}
+
+// Epoch returns the saved epoch.
+func (l *Log) Epoch() uint64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.epoch
+}
+
+// SaveEpoch replaces the saved epoch with e and returns once it is on
+// disk. If it fails, Epoch still returns the old value, but the file may
+// hold either one.
+func (l *Log) SaveEpoch(e uint64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := WriteFileAtomic(l.dir, epochName, []byte(fmt.Sprintln(e))); err != nil {
+		return err
+	}
+	l.epoch = e
+	return nil
+}
+
+// WriteFileAtomic replaces the file name in dir with data and returns once
+// it is on disk. The new file is written beside the old one and renamed
+// over it, so a crash leaves either the old contents or the new ones,
+// never a mix.
+func WriteFileAtomic(dir, name string, data []byte) error {
+	tmp := filepath.Join(dir, name+".tmp")
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		return err
+	}
+	// Like a new file's name, the rename is only durable once the
+	// directory is fsynced.
+	return syncDir(dir)
+}
+
+// loadEpoch reads the epoch file in dir. A missing file means no epoch was
+// ever saved, which reads as 0.
+func loadEpoch(dir string) (uint64, error) {
+	b, err := os.ReadFile(filepath.Join(dir, epochName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	e, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("storage: bad epoch file: %w", err)
+	}
+	return e, nil
 }
 
 // Get returns the record at global position pos.

@@ -1,19 +1,20 @@
-// Package harness runs a real Timber cluster as separate broker processes
-// on one machine, so tests can crash, freeze and cut it apart the way the
-// fault tests do.
+// Package harness runs a real Timber cluster, its brokers and its
+// controller, as separate processes on one machine, so tests can crash,
+// freeze and cut it apart the way the fault tests do.
 //
-// Start builds the broker binary once, gives every broker a data dir and a
-// shared fault-rules file inside a run dir, starts each broker, and waits
-// until each accepts connections. Kill, Restart, Freeze, Thaw, TearTail,
-// SetLink and Heal inject the faults; FinalLogs heals everything, waits
-// for the logs to agree, stops the cluster and returns the logs. While a
-// workload runs, every fault and every heal is recorded in its history.
+// Start builds the broker and controller binaries once, gives every
+// process a data dir and a shared fault-rules file inside a run dir,
+// starts each broker, waits until each accepts connections, and then
+// starts the controller. Kill, Restart, Freeze, Thaw, TearTail, SetLink
+// and Heal inject the faults; the first four also take the controller.
+// FinalLogs heals everything, waits for the logs to agree, stops the
+// cluster and returns the logs. While a workload runs, every fault and
+// every heal is recorded in its history.
 //
-// The seed drives TearTail's torn-tail length, the brokers' fault-rule
+// The seed drives TearTail's torn-tail length, every process's fault-rule
 // draws and the workload's choices, so a failing run can be replayed with
-// the same seed. A failed
-// test keeps its run dir (broker logs, data dirs, rules) and prints where
-// it is; a passing one is deleted.
+// the same seed. A failed test keeps its run dir (process logs, data dirs,
+// rules) and prints where it is; a passing one is deleted.
 package harness
 
 import (
@@ -26,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -47,32 +49,38 @@ const (
 	logName = "log"
 )
 
+// Controller is the index Kill, Restart, Freeze and Thaw take to act on
+// the controller instead of a broker.
+const Controller = -1
+
 // Harness is one running cluster. The zero value is not usable; call
 // Start.
 type Harness struct {
-	t       *testing.T
-	dir     string // the run dir: bin/, logs/, data/, rules.json
-	seed    int64
-	rng     *rand.Rand
-	n       int
-	peers   []string
-	bin     string
-	rules   map[string]faultnet.RuleJSON
-	cmds    []*exec.Cmd // nil while a broker is stopped
-	logF    []*os.File
-	stopped []bool
+	t     *testing.T
+	dir   string // the run dir: bin/, logs/, data/, rules.json
+	seed  int64
+	rng   *rand.Rand
+	n     int
+	peers []string
+	bin   string // the dir holding the broker and controller binaries
+	rules map[string]faultnet.RuleJSON
+	// Keyed by broker index, or Controller.
+	cmds    map[int]*exec.Cmd // nil while a process is stopped
+	logF    map[int]*os.File
+	stopped map[int]bool
 
 	// rec is the running workload's history, which fault events go into
 	// too. nil when no workload is running.
 	rec *history.Recorder
 }
 
-// fixedLeader is the broker every broker is told leads.
-const fixedLeader = 0
-
-// Start builds the broker binary and starts n brokers as processes. Broker
-// 0 is the fixed leader. It fails the test if any broker does not accept
-// connections within a few seconds.
+// Start builds the binaries, starts n brokers as processes, and then
+// starts the controller. Broker 0 is the fixed leader, set by the -leader
+// flag; the brokers do not answer the controller's heartbeats, so the
+// controller never names a leader. Broker i listens on port base+i, where
+// base comes from TIMBER_PORT_BASE (7000 if unset), so runs that overlap
+// in time can each be given their own ports. It fails the test if any
+// broker does not accept connections within a few seconds.
 func Start(t *testing.T, n int, seed int64) *Harness {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "timber-run-")
@@ -86,11 +94,11 @@ func Start(t *testing.T, n int, seed int64) *Harness {
 		seed:    seed,
 		rng:     rand.New(rand.NewSource(seed)),
 		n:       n,
-		bin:     filepath.Join(dir, "bin", "broker"),
+		bin:     filepath.Join(dir, "bin"),
 		rules:   map[string]faultnet.RuleJSON{},
-		cmds:    make([]*exec.Cmd, n),
-		logF:    make([]*os.File, n),
-		stopped: make([]bool, n),
+		cmds:    map[int]*exec.Cmd{},
+		logF:    map[int]*os.File{},
+		stopped: map[int]bool{},
 	}
 	t.Logf("harness: n=%d seed=%d dir=%s", n, seed, dir)
 
@@ -114,18 +122,25 @@ func Start(t *testing.T, n int, seed int64) *Harness {
 		os.RemoveAll(dir)
 	})
 
-	build := exec.Command("go", "build", "-o", h.bin, "./cmd/broker")
+	// With -o naming a dir, go build writes one binary per command into it.
+	build := exec.Command("go", "build", "-o", h.bin+string(filepath.Separator), "./cmd/broker", "./cmd/controller")
 	build.Dir = ".." // the module root, from this package's directory
 	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build broker: %v\n%s", err, out)
+		t.Fatalf("build broker and controller: %v\n%s", err, out)
 	}
 
 	if err := os.MkdirAll(filepath.Join(h.dir, "logs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	rulesPath := h.writeRules()
+	base := 7000
+	if s := os.Getenv("TIMBER_PORT_BASE"); s != "" {
+		if base, err = strconv.Atoi(s); err != nil {
+			t.Fatalf("TIMBER_PORT_BASE=%q: %v", s, err)
+		}
+	}
 	for i := range n {
-		h.peers = append(h.peers, fmt.Sprintf("127.0.0.1:%d", 7000+i))
+		h.peers = append(h.peers, fmt.Sprintf("127.0.0.1:%d", base+i))
 	}
 	for i := range n {
 		h.start(i, rulesPath)
@@ -133,15 +148,18 @@ func Start(t *testing.T, n int, seed int64) *Harness {
 	for i, addr := range h.peers {
 		h.waitDial(i, addr, 5*time.Second)
 	}
+	h.start(Controller, rulesPath)
 	return h
 }
 
-// start runs broker i as a process, logging its output to the run dir.
+// start runs broker i, or the controller, as a process, logging its output
+// to the run dir.
 func (h *Harness) start(i int, rulesPath string) {
 	h.t.Helper()
-	// Append, so a restarted broker's log keeps what it printed before the
+	name := h.name(i)
+	// Append, so a restarted process's log keeps what it printed before the
 	// crash.
-	logFile, err := os.OpenFile(filepath.Join(h.dir, "logs", fmt.Sprintf("b%d.log", i)),
+	logFile, err := os.OpenFile(filepath.Join(h.dir, "logs", name+".log"),
 		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		h.t.Fatal(err)
@@ -151,20 +169,34 @@ func (h *Harness) start(i int, rulesPath string) {
 	}
 	h.logF[i] = logFile
 
-	cmd := exec.Command(h.bin,
-		"-id", fmt.Sprint(i),
+	bin, args := "controller", []string{}
+	if i != Controller {
+		bin, args = "broker", []string{
+			"-id", fmt.Sprint(i),
+			"-leader", "0",
+			"-poll-timeout", pollTimeout.String(),
+		}
+	}
+	cmd := exec.Command(filepath.Join(h.bin, bin), append(args,
 		"-peers", strings.Join(h.peers, ","),
-		"-leader", fmt.Sprint(fixedLeader),
-		"-data", filepath.Join(h.dir, "data", fmt.Sprintf("b%d", i)),
-		"-poll-timeout", pollTimeout.String(),
+		"-data", filepath.Join(h.dir, "data", name),
 		"-faults", rulesPath,
 		"-seed", fmt.Sprint(h.seed+int64(i)),
-	)
+	)...)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
-		h.t.Fatalf("start broker %d: %v", i, err)
+		h.t.Fatalf("start %s: %v", name, err)
 	}
 	h.cmds[i], h.stopped[i] = cmd, false
+}
+
+// name returns what process i is called in file names and fault rules:
+// b<i> for a broker, c for the controller.
+func (h *Harness) name(i int) string {
+	if i == Controller {
+		return "c"
+	}
+	return fmt.Sprintf("b%d", i)
 }
 
 // writeRules marshals the current rules to the shared rules file and
@@ -217,43 +249,49 @@ func (h *Harness) newClient(onResend func(seq uint64)) *client.Client {
 	return c
 }
 
-// Kill crashes broker i: SIGKILL, no cleanup, like a power cut.
+// Kill crashes broker i, or the controller: SIGKILL, no cleanup, like a
+// power cut.
 func (h *Harness) Kill(i int) {
 	h.t.Helper()
 	if h.cmds[i] == nil {
 		return
 	}
-	h.fault("kill", fmt.Sprintf("b%d", i), false, i == fixedLeader)
-	h.cmds[i].Process.Kill() // SIGKILL
-	h.cmds[i].Wait()         // reap it
+	h.fault("kill", h.name(i), false, i == 0) // broker 0 is the fixed leader
+	h.cmds[i].Process.Kill()                  // SIGKILL
+	h.cmds[i].Wait()                          // reap it
 	h.cmds[i] = nil
 	h.stopped[i] = true
 }
 
-// Restart starts broker i again on its existing data dir.
+// Restart starts broker i, or the controller, again on its existing data
+// dir. A broker must accept connections again before it returns; the
+// controller dials out and has no port to wait on.
 func (h *Harness) Restart(i int) {
 	h.t.Helper()
 	h.start(i, filepath.Join(h.dir, "rules.json"))
-	h.waitDial(i, h.peers[i], 5*time.Second)
-	h.fault("kill", fmt.Sprintf("b%d", i), true, false)
+	if i != Controller {
+		h.waitDial(i, h.peers[i], 5*time.Second)
+	}
+	h.fault("kill", h.name(i), true, false)
 }
 
-// Freeze pauses broker i with SIGSTOP; it answers nothing until Thaw.
+// Freeze pauses broker i, or the controller, with SIGSTOP; it does nothing
+// until Thaw.
 func (h *Harness) Freeze(i int) {
 	h.t.Helper()
-	h.fault("freeze", fmt.Sprintf("b%d", i), false, i == fixedLeader)
+	h.fault("freeze", h.name(i), false, i == 0) // broker 0 is the fixed leader
 	if err := h.cmds[i].Process.Signal(syscall.SIGSTOP); err != nil {
-		h.t.Fatalf("freeze broker %d: %v", i, err)
+		h.t.Fatalf("freeze %s: %v", h.name(i), err)
 	}
 }
 
-// Thaw resumes a frozen broker with SIGCONT.
+// Thaw resumes a frozen broker or controller with SIGCONT.
 func (h *Harness) Thaw(i int) {
 	h.t.Helper()
 	if err := h.cmds[i].Process.Signal(syscall.SIGCONT); err != nil {
-		h.t.Fatalf("thaw broker %d: %v", i, err)
+		h.t.Fatalf("thaw %s: %v", h.name(i), err)
 	}
-	h.fault("freeze", fmt.Sprintf("b%d", i), true, false)
+	h.fault("freeze", h.name(i), true, false)
 }
 
 // TearTail appends the first k bytes of a valid frame to broker i's log,
@@ -321,8 +359,8 @@ func (h *Harness) fault(kind, target string, healed, leader bool) {
 }
 
 // FinalLogs heals all faults, then polls every data dir until all logs
-// have the same length or the timeout passes, stops every broker, and
-// returns each broker's log, read with storage.ReadAll.
+// have the same length or the timeout passes, stops the controller and
+// every broker, and returns each broker's log, read with storage.ReadAll.
 func (h *Harness) FinalLogs(within time.Duration) [][]timber.Record {
 	h.t.Helper()
 	h.Heal()
@@ -353,6 +391,7 @@ func (h *Harness) FinalLogs(within time.Duration) [][]timber.Record {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
+	h.Kill(Controller)
 	for i := range h.n {
 		h.Kill(i)
 	}

@@ -116,6 +116,23 @@ func TestDuplicateDeliversTwice(t *testing.T) {
 	}
 }
 
+func TestSendFrameKeepsHeader(t *testing.T) {
+	n, _ := newNet(t, `{"b0->b1":{"dup":1.0}}`, 1)
+	c0, c1 := net.Pipe()
+	t.Cleanup(func() { c0.Close(); c1.Close() })
+	want := timber.Header{ID: 9, From: "c"}
+	go n.SendFrame(c0, "b1", want, pub(1))
+	for range 2 { // both copies of the duplicate
+		h, _, err := timber.ReadFrame(c1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h != want {
+			t.Fatalf("header = %+v, want %+v", h, want)
+		}
+	}
+}
+
 func TestDelayedMessageArrivesLate(t *testing.T) {
 	n, _ := newNet(t, `{"b0->b1":{"delay":"80ms"}}`, 1)
 	c0, ch := pipe(t)
