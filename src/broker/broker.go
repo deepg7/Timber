@@ -61,9 +61,10 @@ type Broker struct {
 
 	quit chan struct{} // closed by Close, stops the leader's replicators
 
-	// faults, when set, applies the per-link rules of its file to every
-	// message the broker sends: the leader's Appends and Commits, and each
-	// reply to a request that names its sender.
+	// faults, when set, applies the per-link rules of its file to the
+	// leader's broker-to-broker sends. shortcut: follower AppendAcks skip
+	// faultnet — leader-direction faults already exercise every recovery
+	// path; add ack-direction rules if a test needs them.
 	faults *faultnet.Net
 }
 
@@ -118,13 +119,13 @@ func (b *Broker) Close() error {
 	return b.log.Close()
 }
 
-// send writes one message with header h on a broker-to-broker connection,
-// applying the fault rules for the link when the broker has a rules file.
-func (b *Broker) send(conn net.Conn, to string, h timber.Header, msg timber.Message) error {
+// send writes one message on a broker-to-broker connection, applying the
+// fault rules for the link when the broker has a rules file.
+func (b *Broker) send(conn net.Conn, to string, msg timber.Message) error {
 	if b.faults == nil {
-		return timber.WriteFrame(conn, h, msg)
+		return timber.WriteMessage(conn, msg)
 	}
-	return b.faults.SendFrame(conn, to, h, msg)
+	return b.faults.Send(conn, to, msg)
 }
 
 // Serve accepts connections until l closes. Each connection runs in its

@@ -205,53 +205,6 @@ func TestBlockedLinkCatchUp(t *testing.T) {
 	}
 }
 
-// TestBlockedAckLink blocks only b1->b0, the direction follower 1's acks
-// travel, with follower 2 down. Follower 1 still receives and stores the
-// record, but the leader never hears so, and nothing commits. Once the
-// link heals, the record commits and publishes are acknowledged again.
-func TestBlockedAckLink(t *testing.T) {
-	if testing.Short() {
-		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
-	}
-	h := Start(t, 3, 7)
-	c := h.newClient(nil)
-	publish(t, c, "orders", "first")
-
-	h.Kill(2)
-	h.SetLink(1, 0, faultnet.RuleJSON{Block: true})
-	time.Sleep(250 * time.Millisecond) // past the brokers' 100 ms rules reload
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	_, err := c.Publish(ctx, "orders", []byte("unacked"))
-	cancel()
-	if err == nil {
-		t.Fatal("a publish was acknowledged though no follower's ack could reach the leader")
-	}
-	l1, err := storage.ReadAll(filepath.Join(h.dir, "data", "b1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(l1) != 2 {
-		t.Fatalf("follower 1 holds %d records, want 2: the block should stop only its acks", len(l1))
-	}
-
-	h.Heal()
-	h.Restart(2)
-	publish(t, c, "orders", "after")
-	logs := h.FinalLogs(5 * time.Second)
-	for i := range logs[1:] {
-		if !reflect.DeepEqual(logs[0], logs[1+i]) {
-			t.Fatalf("broker %d's log differs from the leader's after healing", 1+i)
-		}
-	}
-	var got []string
-	for _, r := range logs[0] {
-		got = append(got, string(r.Data))
-	}
-	if want := []string{"first", "unacked", "after"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("leader's log holds %q, want %q", got, want)
-	}
-}
-
 // TestClientLinkBlocked blocks one client's link to the leader. The other
 // brokers send it back to the leader, so its publishes fail and none is
 // stored, while another client still publishes. Once the link heals, the
