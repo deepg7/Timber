@@ -199,21 +199,24 @@ func (s *shop) reader(c *client.Client, topic, name string) (*client.Reader, str
 }
 
 // chargeLoop reads orders, charges (a short sleep) and publishes payments.
-// A failed publish does not kill the loop: the batch is retried whole, and
-// a record that published before the failure publishes again — the
-// duplicate the replay's dedupe removes. The position is saved only after
-// a clean batch, so a crash between publish and save replays the charge
-// the same way.
+// Nothing kills the loop but the shop shutting down: a failed read (the
+// leader is down) or a failed publish retries after a second. A batch is
+// retried whole — Next already moved past it, so re-reading would skip
+// it — and a record that published before the failure publishes again,
+// the duplicate the replay's dedupe removes. The position is saved only
+// after a clean batch, so a crash between publish and save replays the
+// charge the same way.
 func (s *shop) chargeLoop(ctx context.Context, r *client.Reader, path string) {
 	down := false
-	for {
+	for ctx.Err() == nil {
 		recs, err := r.Next(ctx)
 		if err != nil {
-			return
-		}
-		if !s.chargeBatch(ctx, recs, &down) {
-			time.Sleep(time.Second) // the cluster is stalled; try the batch again
+			s.stall(&down, "payment")
+			time.Sleep(time.Second)
 			continue
+		}
+		for !s.chargeBatch(ctx, recs, &down) && ctx.Err() == nil {
+			time.Sleep(time.Second)
 		}
 		down = false
 		s.save(r, path, "payment")
@@ -238,17 +241,19 @@ func (s *shop) chargeBatch(ctx context.Context, recs []timber.Record, down *bool
 	return true
 }
 
-// shipLoop reads payments and publishes shipments.
+// shipLoop reads payments and publishes shipments, with the same retry
+// rules as chargeLoop.
 func (s *shop) shipLoop(ctx context.Context, r *client.Reader, path string) {
 	down := false
-	for {
+	for ctx.Err() == nil {
 		recs, err := r.Next(ctx)
 		if err != nil {
-			return
-		}
-		if !s.shipBatch(ctx, recs, &down) {
+			s.stall(&down, "shipping")
 			time.Sleep(time.Second)
 			continue
+		}
+		for !s.shipBatch(ctx, recs, &down) && ctx.Err() == nil {
+			time.Sleep(time.Second)
 		}
 		down = false
 		s.save(r, path, "shipping")
