@@ -19,11 +19,21 @@ web=$scripts/../cmd/shop/web
 state=$root/shop
 mkdir -p "$state"
 
+# An orphaned run's services would interleave with this one's — two
+# checkouts streaming, two payers charging — so kill any first.
+pkill -f "bin/shop -role" >/dev/null 2>&1 || true
+sleep 0.3
+
 peers=127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
+keep=${KEEP:-0} # KEEP=1 leaves the cluster and services running after the demo
 stop_all() {
+	[ "$keep" = 1 ] && return
 	for f in "$root"/shop-*.pid; do
 		kill "$(cat "$f")" >/dev/null 2>&1 || true
 	done
+	# The pid files may be gone (cluster.sh start wipes $root); catch
+	# survivors by name so nothing is left behind.
+	pkill -f "bin/shop -role" >/dev/null 2>&1 || true
 	"$scripts/cluster.sh" stop >/dev/null 2>&1 || true
 }
 trap stop_all EXIT
@@ -98,3 +108,9 @@ print("final check:", "PASS — every order charged and shipped exactly once" if
       else f'FAIL — orders {s["orders"]}, charges {s["uniqueCharges"]}, shipments {s["shipments"]}')
 sys.exit(0 if ok else 1)
 PY
+
+if [ "$keep" = 1 ]; then
+	echo
+	echo "== stack left running: dashboard http://localhost:8080"
+	echo "==   stop it with: scripts/demo-stop.sh"
+fi
