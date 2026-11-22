@@ -83,10 +83,10 @@ func startBenchCluster(t *testing.T, n int) []string {
 	return peers
 }
 
-// TestDelivery runs the B2 shape on 3 brokers at the reference load with a
-// waiting reader, over 1, 4 and 16 publishers: every row must have all
-// columns, a counted series, and a delivery p99 that arrived in plausible
-// time, or the run printed nothing useful.
+// TestDelivery runs the publisher sweep's shape on 3 brokers at the
+// reference load with a waiting reader, over 1, 4 and 16 publishers:
+// every row must have all columns, a counted series, and a delivery p99
+// that arrived in plausible time, or the run printed nothing useful.
 func TestDelivery(t *testing.T) {
 	brokers := startBenchCluster(t, 3)
 	dur := 5 * time.Second
