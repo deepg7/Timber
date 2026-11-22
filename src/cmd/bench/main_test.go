@@ -41,7 +41,7 @@ func TestRun(t *testing.T) {
 		return n
 	}
 
-	row, err := run(context.Background(), brokers, 2, 100, 0, 0, time.Second)
+	row, _, err := run(context.Background(), brokers, 2, 100, 0, 0, time.Second, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,11 +50,67 @@ func TestRun(t *testing.T) {
 	}
 
 	// 20 records/s for 1 s should publish about 20.
-	row, err = run(context.Background(), brokers, 2, 100, 20, 0, time.Second)
+	row, _, err = run(context.Background(), brokers, 2, 100, 20, 0, time.Second, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n := records(row); n < 10 || n > 25 {
 		t.Errorf("rate-limited run published %d records, want about 20: %s", n, row)
+	}
+}
+
+// startBenchCluster starts n in-process brokers (broker 0 leads) with
+// replication between them, and returns the peer addresses.
+func startBenchCluster(t *testing.T, n int) []string {
+	t.Helper()
+	var peers []string
+	for i := range n {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		peers = append(peers, ln.Addr().String())
+		b, err := broker.New(i, 0, peers, t.TempDir(), time.Second, "", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go b.Serve(ln)
+		t.Cleanup(func() {
+			b.Close()
+			ln.Close()
+		})
+	}
+	return peers
+}
+
+// TestDelivery runs the B2 shape on 3 brokers at the reference load with a
+// waiting reader, over 1, 4 and 16 publishers: every row must have all
+// columns, a counted series, and a delivery p99 that arrived in plausible
+// time, or the run printed nothing useful.
+func TestDelivery(t *testing.T) {
+	brokers := startBenchCluster(t, 3)
+	dur := 5 * time.Second
+	if testing.Short() {
+		dur = time.Second
+	}
+	for _, pubs := range []int{1, 4, 16} {
+		row, _, err := run(context.Background(), brokers, pubs, 1024, 100, 500*time.Millisecond, dur, "b2", true)
+		if err != nil {
+			t.Fatalf("%d publishers: %v", pubs, err)
+		}
+		cols := strings.Split(row, ",")
+		if len(cols) != len(strings.Split(header, ",")) {
+			t.Fatalf("%d publishers: row %q has %d columns, want %d", pubs, row, len(cols), len(strings.Split(header, ",")))
+		}
+		if cols[11] != "b2" {
+			t.Errorf("%d publishers: series %q, want b2", pubs, cols[11])
+		}
+		d99, err := strconv.ParseFloat(cols[13], 64)
+		if err != nil {
+			t.Fatalf("%d publishers: delivery p99 %q: %v", pubs, cols[13], err)
+		}
+		if d99 <= 0 || d99 > 2000 {
+			t.Errorf("%d publishers: delivery p99 %g ms looks wrong", pubs, d99)
+		}
 	}
 }
