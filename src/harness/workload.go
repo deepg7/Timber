@@ -72,29 +72,28 @@ func (h *Harness) startLoad(l load) (stop func() []history.Event) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
+	h.wlMu.Lock()
+	h.pubCancel = make([]context.CancelFunc, l.publishers)
+	h.pubKilled = make([]bool, l.publishers)
+	h.pubGate = make([]chan struct{}, l.publishers)
+	h.pubStart = make([]func(), l.publishers)
+	h.readerCancel = make([]context.CancelFunc, l.readers)
+	h.readerStart = make([]func(), l.readers)
 	for i := range l.publishers {
-		proc := fmt.Sprintf("pub-%d", i)
-		// A record sent again may be stored twice, and the checker allows
-		// that only where the history shows a resend.
-		var c *client.Client
-		c = h.newClient(func(seq uint64) {
-			h.record(rec, history.Event{Proc: proc, Op: history.Publish, Phase: history.Resend, PublisherID: c.ID(), Seq: seq})
-		})
-		rng := rand.New(rand.NewSource(h.seed + int64(i)))
-		wg.Go(func() { h.publishLoop(ctx, proc, c, l, rng, rec) })
+		h.startPublisher(&wg, ctx, i, l, rec)
 	}
 	for i := range l.readers {
-		c := h.newClient(nil)
-		var rng *rand.Rand
-		if l.restarts {
-			rng = rand.New(rand.NewSource(h.seed + int64(l.publishers+i)))
-		}
-		wg.Go(func() { h.readLoop(ctx, fmt.Sprintf("reader-%d", i), c, rng, rec) })
+		h.startReader(&wg, ctx, i, l, rec)
 	}
+	h.wlMu.Unlock()
 
 	finish := func() {
 		cancel()
 		wg.Wait()
+		h.wlMu.Lock()
+		h.pubCancel, h.pubKilled, h.pubGate, h.pubStart = nil, nil, nil, nil
+		h.readerCancel, h.readerStart = nil, nil
+		h.wlMu.Unlock()
 	}
 	// If the test stops early, the clients still stop before the brokers
 	// are killed. Cleanups run last-registered first.
@@ -115,11 +114,122 @@ func (h *Harness) startLoad(l load) (stop func() []history.Event) {
 	}
 }
 
+// startPublisher launches publisher i with a fresh client, so a publisher
+// started after a kill has a new unique publisher ID, as a restarted
+// publisher process would. The caller holds wlMu.
+func (h *Harness) startPublisher(wg *sync.WaitGroup, parent context.Context, i int, l load, rec *history.Recorder) {
+	proc := fmt.Sprintf("pub-%d", i)
+	ctx, cancel := context.WithCancel(parent)
+	// A record sent again may be stored twice, and the checker allows
+	// that only where the history shows a resend.
+	var c *client.Client
+	c = h.newClient(func(seq uint64) {
+		h.record(rec, history.Event{Proc: proc, Op: history.Publish, Phase: history.Resend, PublisherID: c.ID(), Seq: seq})
+	})
+	rng := rand.New(rand.NewSource(h.seed + int64(i)))
+	h.pubCancel[i], h.pubKilled[i], h.pubGate[i] = cancel, false, nil
+	h.pubStart[i] = func() { h.startPublisher(wg, parent, i, l, rec) }
+	wg.Go(func() { h.publishLoop(ctx, i, proc, c, l, rng, rec) })
+}
+
+// startReader launches reader i, resuming from its positions file when it
+// has one, as a restarted reader does. The caller holds wlMu.
+func (h *Harness) startReader(wg *sync.WaitGroup, parent context.Context, i int, l load, rec *history.Recorder) {
+	proc := fmt.Sprintf("reader-%d", i)
+	ctx, cancel := context.WithCancel(parent)
+	c := h.newClient(nil)
+	var rng *rand.Rand
+	if l.restarts {
+		rng = rand.New(rand.NewSource(h.seed + int64(l.publishers+i)))
+	}
+	h.readerCancel[i] = cancel
+	h.readerStart[i] = func() { h.startReader(wg, parent, i, l, rec) }
+	wg.Go(func() {
+		path := filepath.Join(h.dir, proc+".positions")
+		r, err := c.Resume(path)
+		if err != nil {
+			from := map[string]uint64{}
+			for _, t := range topics {
+				from[t] = 0
+			}
+			r = c.NewReader(from)
+		} else {
+			h.record(rec, history.Event{Proc: proc, Op: history.Restart, Positions: r.Positions()})
+		}
+		h.readLoop(ctx, proc, c, r, rng, rec)
+	})
+}
+
+// killPublisher abandons publisher i like a crashed process: an in-flight
+// publish's result is dropped without an event, and the record it may
+// already have stored stays, as after a real crash.
+func (h *Harness) killPublisher(i int) {
+	h.wlMu.Lock()
+	defer h.wlMu.Unlock()
+	if h.pubCancel[i] == nil {
+		return
+	}
+	h.pubKilled[i] = true
+	h.pubCancel[i]()
+}
+
+// freezePublisher pauses publisher i between publishes until thawPublisher.
+func (h *Harness) freezePublisher(i int) {
+	h.wlMu.Lock()
+	defer h.wlMu.Unlock()
+	if h.pubCancel[i] == nil {
+		return
+	}
+	h.pubGate[i] = make(chan struct{})
+}
+
+// thawPublisher releases a frozen publisher.
+func (h *Harness) thawPublisher(i int) {
+	h.wlMu.Lock()
+	defer h.wlMu.Unlock()
+	if h.pubGate[i] == nil {
+		return
+	}
+	close(h.pubGate[i])
+	h.pubGate[i] = nil
+}
+
+// killReader abandons reader i like a crashed process: its in-flight read
+// fails, and nothing it received after its last save is recorded.
+func (h *Harness) killReader(i int) {
+	h.wlMu.Lock()
+	defer h.wlMu.Unlock()
+	if h.readerCancel[i] == nil {
+		return
+	}
+	h.readerCancel[i]()
+}
+
+// restartReader starts a fresh reader i from its positions file.
+func (h *Harness) restartReader(i int) {
+	h.wlMu.Lock()
+	defer h.wlMu.Unlock()
+	if h.readerStart[i] == nil {
+		return
+	}
+	h.readerStart[i]()
+}
+
+// startPub starts a fresh publisher i with a new publisher ID.
+func (h *Harness) startPub(i int) {
+	h.wlMu.Lock()
+	defer h.wlMu.Unlock()
+	if h.pubStart[i] == nil {
+		return
+	}
+	h.pubStart[i]()
+}
+
 // publishLoop publishes to random topics, one record at a time, until ctx
 // is done, at l's share of its rate if it has one. Each record's data
 // starts with "<publisherID>-<seq>", padded to l.size, so it is easy to
 // find in a history file or a log dump.
-func (h *Harness) publishLoop(ctx context.Context, proc string, c *client.Client, l load, rng *rand.Rand, rec *history.Recorder) {
+func (h *Harness) publishLoop(ctx context.Context, i int, proc string, c *client.Client, l load, rng *rand.Rand, rec *history.Recorder) {
 	var tick <-chan time.Time
 	if l.rate > 0 {
 		t := time.NewTicker(time.Duration(float64(time.Second) * float64(l.publishers) / l.rate))
@@ -136,6 +246,13 @@ func (h *Harness) publishLoop(ctx context.Context, proc string, c *client.Client
 			case <-tick:
 			}
 		}
+		if g := h.pubGateAt(i); g != nil {
+			select {
+			case <-g:
+			case <-ctx.Done():
+				return
+			}
+		}
 		data := fmt.Appendf(nil, "%s-%d", c.ID(), seq)
 		if len(data) < l.size {
 			data = append(data, bytes.Repeat([]byte("."), l.size-len(data))...)
@@ -149,6 +266,9 @@ func (h *Harness) publishLoop(ctx context.Context, proc string, c *client.Client
 		}
 		h.record(rec, e)
 		ack, err := c.Publish(ctx, e.Topic, e.Data)
+		if h.publisherKilled(i) {
+			return // crashed mid-publish: the record may or may not be stored
+		}
 		if err != nil {
 			e.Phase = history.Fail
 		} else {
@@ -158,18 +278,27 @@ func (h *Harness) publishLoop(ctx context.Context, proc string, c *client.Client
 	}
 }
 
-// readLoop reads every topic from #0 until ctx is done. A failed read keeps
-// the reader's place, so the next read continues where it was. With rng
-// set, the reader also saves its positions after some reads and restarts
-// from its file after others, recording both.
-func (h *Harness) readLoop(ctx context.Context, proc string, c *client.Client, rng *rand.Rand, rec *history.Recorder) {
-	from := map[string]uint64{}
-	for _, t := range topics {
-		from[t] = 0
-	}
-	r := c.NewReader(from)
-	defer func() { r.Close() }() // r changes on each restart
+// pubGateAt returns publisher i's gate, nil while it runs freely.
+func (h *Harness) pubGateAt(i int) chan struct{} {
+	h.wlMu.Lock()
+	defer h.wlMu.Unlock()
+	return h.pubGate[i]
+}
 
+// publisherKilled reports whether publisher i was killed, so its loop can
+// exit without recording the in-flight publish's result.
+func (h *Harness) publisherKilled(i int) bool {
+	h.wlMu.Lock()
+	defer h.wlMu.Unlock()
+	return h.pubKilled[i]
+}
+
+// readLoop reads every topic until ctx is done, keeping the reader's place
+// across failed reads. With rng set, it also saves its positions after
+// some reads and restarts from its file after others, recording both. The
+// reader r comes in from startReader: fresh from #0, or resumed from the
+// positions file after a kill.
+func (h *Harness) readLoop(ctx context.Context, proc string, c *client.Client, r *client.Reader, rng *rand.Rand, rec *history.Recorder) {
 	path := filepath.Join(h.dir, proc+".positions")
 	save := func() {
 		positions := r.Positions()

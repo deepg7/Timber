@@ -18,6 +18,7 @@
 package harness
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -72,6 +74,18 @@ type Harness struct {
 	// rec is the running workload's history, which fault events go into
 	// too. nil when no workload is running.
 	rec *history.Recorder
+
+	// Workload client controls, set by startLoad and cleared on stop.
+	// cancel abandons one client like a crashed process; start relaunches
+	// it with a fresh client and publisher ID; gate, when not nil, pauses
+	// a publisher between publishes until it is closed.
+	wlMu         sync.Mutex
+	pubCancel    []context.CancelFunc
+	pubKilled    []bool
+	pubGate      []chan struct{}
+	pubStart     []func()
+	readerCancel []context.CancelFunc
+	readerStart  []func()
 }
 
 // Start builds the binaries, starts n brokers as processes, and then
