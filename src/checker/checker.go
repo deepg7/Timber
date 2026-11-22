@@ -81,10 +81,6 @@ func CheckProgress(events []history.Event, l Limits) []Violation {
 	return vs
 }
 
-// epochTopic is the topic of the record a new leader writes when it takes
-// over. No client publishes to it.
-const epochTopic = "__epoch__"
-
 // pubID names one publish: the record a publisher sent with this Seq.
 type pubID struct {
 	publisher string
@@ -365,7 +361,7 @@ func checkInvented(events []history.Event, logs [][]timber.Record) []Violation {
 	for i, log := range logs {
 		stored := map[pubID]int{}
 		for _, r := range log {
-			if r.Topic == epochTopic {
+			if r.Topic == timber.EpochTopic {
 				continue
 			}
 			k := pubID{r.PublisherID, r.Seq}

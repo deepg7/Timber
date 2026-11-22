@@ -252,7 +252,7 @@ func TestCheck(t *testing.T) {
 		},
 		{
 			name: "a new leader's epoch record is not a client's",
-			logs: [][]timber.Record{{{Topic: epochTopic, Data: []byte("2"), PublisherID: "broker-1", Seq: 2}}},
+			logs: [][]timber.Record{{{Topic: timber.EpochTopic, Data: []byte("2"), PublisherID: "broker-1", Seq: 2}}},
 		},
 
 		// Resume without gaps.

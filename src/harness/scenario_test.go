@@ -37,14 +37,17 @@ func jittered(rng *rand.Rand, from time.Duration) time.Duration {
 }
 
 // TestPublisherCrashAndResend: crash a publisher mid-publish and start a replacement
-// with a new publisher ID, then freeze the leader past the clients'
-// request timeout, so in-flight publishes are resent and the originals
-// are stored too. The checker must see every duplicate covered by a
-// resend event, and the final logs identical: durability, real-time order
-// and no invented records.
+// with a new publisher ID, then freeze the leader for longer than the
+// clients' request timeout but shorter than the controller's detection
+// timeout. In-flight publishes are resent to the frozen leader, which
+// stays leader, so on thawing it stores the originals and the resends.
+// The checker must see every duplicate covered by a resend event, and the
+// final logs identical: durability, real-time order and no invented
+// records.
 func TestPublisherCrashAndResend(t *testing.T) {
 	seed := scenarioSeed(t, 13)
 	h := Start(t, 3, seed)
+	h.requestTimeout = 250 * time.Millisecond
 	stop := h.StartWorkload()
 	rng := rand.New(rand.NewSource(seed))
 
@@ -53,7 +56,7 @@ func TestPublisherCrashAndResend(t *testing.T) {
 		{At: crash, Do: "kill-pub 1"},
 		{At: crash + 500*time.Millisecond, Do: "start-pub 1"},
 		{At: crash + time.Second, Do: "freeze 0"},
-		{At: crash + 4*time.Second, Do: "thaw 0"},
+		{At: crash + 1500*time.Millisecond, Do: "thaw 0"},
 	})
 	events := stop()
 	logs := h.FinalLogs(10 * time.Second)

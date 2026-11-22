@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"p3/broker"
+	"p3/timber"
 )
 
 // TestRun benchmarks a one-broker cluster run inside the test, once as
@@ -18,13 +19,14 @@ func TestRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := broker.New(0, 0, []string{ln.Addr().String()}, t.TempDir(), time.Second, "", 1)
+	b, err := broker.New(0, []string{ln.Addr().String()}, t.TempDir(), time.Second, "", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	go b.Serve(ln)
 	t.Cleanup(func() { b.Close() })
 	brokers := []string{ln.Addr().String()}
+	lead(t, brokers[0])
 
 	// records returns the records column of a row, after checking the row
 	// has every column.
@@ -59,18 +61,23 @@ func TestRun(t *testing.T) {
 	}
 }
 
-// startBenchCluster starts n in-process brokers (broker 0 leads) with
-// replication between them, and returns the peer addresses.
+// startBenchCluster starts n in-process brokers with replication between
+// them, sends each the heartbeat the controller would, naming broker 0
+// leader of epoch 1, and returns the peer addresses.
 func startBenchCluster(t *testing.T, n int) []string {
 	t.Helper()
+	var lns []net.Listener
 	var peers []string
-	for i := range n {
+	for range n {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
+		lns = append(lns, ln)
 		peers = append(peers, ln.Addr().String())
-		b, err := broker.New(i, 0, peers, t.TempDir(), time.Second, "", 1)
+	}
+	for i, ln := range lns {
+		b, err := broker.New(i, peers, t.TempDir(), time.Second, "", 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,7 +87,27 @@ func startBenchCluster(t *testing.T, n int) []string {
 			ln.Close()
 		})
 	}
+	for _, addr := range peers {
+		lead(t, addr)
+	}
 	return peers
+}
+
+// lead sends the broker at addr the heartbeat the controller would, naming
+// broker 0 leader of epoch 1.
+func lead(t *testing.T, addr string) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := timber.WriteMessage(conn, &timber.Heartbeat{Epoch: 1, Leader: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := timber.ReadMessage(conn); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestDelivery runs the publisher sweep's shape on 3 brokers at the

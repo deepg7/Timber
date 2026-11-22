@@ -12,20 +12,33 @@ import (
 )
 
 // startLeader runs a one-broker cluster (the leader alone) in the test and
-// returns its address.
+// returns its address. Its epoch-start record is at position 0, so the
+// first publish lands at 1.
 func startLeader(t *testing.T, pollTimeout time.Duration) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := New(0, 0, []string{ln.Addr().String()}, t.TempDir(), pollTimeout, "", 0)
+	b, err := New(0, []string{ln.Addr().String()}, t.TempDir(), pollTimeout, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	go b.Serve(ln)
 	t.Cleanup(func() { b.Close() })
+	heartbeat(t, ln.Addr().String(), 1, 0)
 	return ln.Addr().String()
+}
+
+// heartbeat sends the broker at addr the heartbeat the controller would:
+// epoch, led by broker leader.
+func heartbeat(t *testing.T, addr string, epoch uint64, leader int) *timber.Status {
+	t.Helper()
+	st, ok := call(t, addr, &timber.Heartbeat{Epoch: epoch, Leader: leader}).(*timber.Status)
+	if !ok {
+		t.Fatal("heartbeat got no Status")
+	}
+	return st
 }
 
 // call sends one message to addr and returns the reply.
@@ -72,14 +85,14 @@ func read(t *testing.T, addr string, positions map[string]uint64, max int) []tim
 func TestTwoTopics(t *testing.T) {
 	addr := startLeader(t, time.Second)
 
-	if ack := publish(t, addr, "orders", "a"); ack.TopicNum != 0 || ack.GlobalPos != 0 {
-		t.Fatalf("first orders publish acked %s#%d@%d, want orders#0@0", ack.Topic, ack.TopicNum, ack.GlobalPos)
+	if ack := publish(t, addr, "orders", "a"); ack.TopicNum != 0 || ack.GlobalPos != 1 {
+		t.Fatalf("first orders publish acked %s#%d@%d, want orders#0@1", ack.Topic, ack.TopicNum, ack.GlobalPos)
 	}
-	if ack := publish(t, addr, "payments", "p"); ack.TopicNum != 0 || ack.GlobalPos != 1 {
-		t.Fatalf("first payments publish acked %s#%d@%d, want payments#0@1", ack.Topic, ack.TopicNum, ack.GlobalPos)
+	if ack := publish(t, addr, "payments", "p"); ack.TopicNum != 0 || ack.GlobalPos != 2 {
+		t.Fatalf("first payments publish acked %s#%d@%d, want payments#0@2", ack.Topic, ack.TopicNum, ack.GlobalPos)
 	}
-	if ack := publish(t, addr, "orders", "b"); ack.TopicNum != 1 || ack.GlobalPos != 2 {
-		t.Fatalf("second orders publish acked %s#%d@%d, want orders#1@2", ack.Topic, ack.TopicNum, ack.GlobalPos)
+	if ack := publish(t, addr, "orders", "b"); ack.TopicNum != 1 || ack.GlobalPos != 3 {
+		t.Fatalf("second orders publish acked %s#%d@%d, want orders#1@3", ack.Topic, ack.TopicNum, ack.GlobalPos)
 	}
 
 	recs := read(t, addr, map[string]uint64{"orders": 0, "payments": 0}, 0)
@@ -96,7 +109,7 @@ func TestTwoTopics(t *testing.T) {
 		if r.Topic != w.topic || r.TopicNum != w.num || string(r.Data) != w.data {
 			t.Errorf("record %d is %s#%d %q, want %s#%d %q", i, r.Topic, r.TopicNum, r.Data, w.topic, w.num, w.data)
 		}
-		if got := r.GlobalPos; got != uint64(i) {
+		if got := r.GlobalPos; got != uint64(i)+1 {
 			t.Errorf("record %d has global position %d, records are out of order", i, got)
 		}
 	}
@@ -197,32 +210,38 @@ func TestReadTimeout(t *testing.T) {
 	}
 }
 
-// TestNotLeader checks that a follower directs clients to the leader for
-// both publishes and reads.
+// TestNotLeader checks that a follower answers publishes and reads with
+// NotLeader: with no address before any heartbeat, and with the leader's
+// address once a heartbeat has named it.
 func TestNotLeader(t *testing.T) {
 	leaderAddr := "127.0.0.1:1" // the leader need not be running for this test
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	follower, err := New(1, 0, []string{leaderAddr, ln.Addr().String()}, t.TempDir(), time.Second, "", 0)
+	follower, err := New(1, []string{leaderAddr, ln.Addr().String()}, t.TempDir(), time.Second, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	go follower.Serve(ln)
 	t.Cleanup(func() { follower.Close() })
 
-	for _, msg := range []timber.Message{
-		&timber.Publish{Topic: "orders", Data: []byte("a")},
-		&timber.Read{Positions: map[string]uint64{"orders": 0}},
-	} {
-		reply := call(t, ln.Addr().String(), msg)
-		nl, ok := reply.(*timber.NotLeader)
-		if !ok {
-			t.Fatalf("%T: got %T, want NotLeader", msg, reply)
+	for _, want := range []string{"", leaderAddr} {
+		if want != "" {
+			heartbeat(t, ln.Addr().String(), 1, 0)
 		}
-		if nl.LeaderAddr != leaderAddr {
-			t.Fatalf("NotLeader points at %q, want %q", nl.LeaderAddr, leaderAddr)
+		for _, msg := range []timber.Message{
+			&timber.Publish{Topic: "orders", Data: []byte("a")},
+			&timber.Read{Positions: map[string]uint64{"orders": 0}},
+		} {
+			reply := call(t, ln.Addr().String(), msg)
+			nl, ok := reply.(*timber.NotLeader)
+			if !ok {
+				t.Fatalf("%T: got %T, want NotLeader", msg, reply)
+			}
+			if nl.LeaderAddr != want {
+				t.Fatalf("NotLeader points at %q, want %q", nl.LeaderAddr, want)
+			}
 		}
 	}
 }
@@ -250,8 +269,8 @@ func TestRejectsBadPublish(t *testing.T) {
 	reject("empty topic", &timber.Publish{Data: []byte("a")})
 	reject("oversized record", &timber.Publish{Topic: "orders", Data: bytes.Repeat([]byte("x"), timber.MaxRecordSize+1)})
 
-	if ack := publish(t, addr, "orders", "a"); ack.GlobalPos != 0 {
-		t.Fatalf("good publish acked @%d, want @0: a rejected publish consumed a position", ack.GlobalPos)
+	if ack := publish(t, addr, "orders", "a"); ack.GlobalPos != 1 {
+		t.Fatalf("good publish acked @%d, want @1: a rejected publish consumed a position", ack.GlobalPos)
 	}
 }
 
@@ -314,8 +333,8 @@ func TestSkipsRepeatedRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	h, reply := frame(t, conn, timber.Header{ID: 2}, &timber.Publish{Topic: "orders", Data: []byte("b"), PublisherID: "pub-1", Seq: 1})
-	if ack, ok := reply.(*timber.PublishAck); !ok || h.ID != 2 || ack.GlobalPos != 1 {
-		t.Fatalf("second publish: got ID %d, %+v; want ID 2 and global position 1", h.ID, reply)
+	if ack, ok := reply.(*timber.PublishAck); !ok || h.ID != 2 || ack.GlobalPos != 2 {
+		t.Fatalf("second publish: got ID %d, %+v; want ID 2 and global position 2", h.ID, reply)
 	}
 	if recs := read(t, addr, map[string]uint64{"orders": 0}, 0); len(recs) != 2 {
 		t.Fatalf("log holds %d records, want 2: the copy was stored", len(recs))
@@ -333,12 +352,13 @@ func TestRepliesFollowFaultRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := New(0, 0, []string{ln.Addr().String()}, t.TempDir(), time.Second, rules, 1)
+	b, err := New(0, []string{ln.Addr().String()}, t.TempDir(), time.Second, rules, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	go b.Serve(ln)
 	t.Cleanup(func() { b.Close() })
+	heartbeat(t, ln.Addr().String(), 1, 0)
 
 	pub := &timber.Publish{Topic: "orders", Data: []byte("a"), PublisherID: "pub-1"}
 	for _, from := range []string{"cut", "open"} {

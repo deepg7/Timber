@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
-
-	"path/filepath"
 
 	"p3/client"
 	"p3/controller"
@@ -17,6 +17,11 @@ import (
 	"p3/storage"
 	"p3/timber"
 )
+
+// clientRecords returns recs without the leaders' epoch-start records.
+func clientRecords(recs []timber.Record) []timber.Record {
+	return slices.DeleteFunc(slices.Clone(recs), func(r timber.Record) bool { return r.Topic == timber.EpochTopic })
+}
 
 func publish(t *testing.T, c *client.Client, topic, data string) timber.PublishAck {
 	t.Helper()
@@ -53,8 +58,8 @@ func TestKillRestart(t *testing.T) {
 			t.Fatalf("broker %d's log differs from the leader's after restart", 1+i)
 		}
 	}
-	if len(logs[0]) != 3 {
-		t.Fatalf("leader log has %d records, want 3", len(logs[0]))
+	if n := len(clientRecords(logs[0])); n != 3 {
+		t.Fatalf("leader log has %d published records, want 3", n)
 	}
 }
 
@@ -104,7 +109,9 @@ func TestControllerKillFreeze(t *testing.T) {
 }
 
 // TestFreezeThaw freezes the leader: a publish inside the freeze gets no
-// reply within a second, and after the thaw publishes work again.
+// reply within half a second, and after the thaw publishes work again.
+// The freeze is shorter than the controller's detection timeout, so the
+// leader is not replaced.
 func TestFreezeThaw(t *testing.T) {
 	if testing.Short() {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
@@ -113,11 +120,11 @@ func TestFreezeThaw(t *testing.T) {
 	c := h.newClient(nil)
 
 	h.Freeze(0)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	_, err := c.Publish(ctx, "orders", []byte("frozen"))
 	cancel()
 	if err == nil {
-		t.Fatal("publish to a frozen leader got a reply within 1 s")
+		t.Fatal("publish to a frozen leader got a reply within 500 ms")
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("publish to frozen leader: got %v, want a deadline timeout", err)
@@ -148,8 +155,8 @@ func TestTearTail(t *testing.T) {
 	h.Restart(2)
 
 	logs := h.FinalLogs(5 * time.Second)
-	if len(logs[2]) != 5 {
-		t.Fatalf("torn broker recovered with %d records, want the 5 complete ones", len(logs[2]))
+	if n := len(clientRecords(logs[2])); n != 5 {
+		t.Fatalf("torn broker recovered with %d published records, want the 5 complete ones", n)
 	}
 	for i := range logs[2:] {
 		if !reflect.DeepEqual(logs[0], logs[1+i]) {
@@ -182,15 +189,15 @@ func TestBlockedLinkCatchUp(t *testing.T) {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	if len(l0) != 3 {
-		t.Fatalf("leader log has %d records, want 3", len(l0))
+	if n := len(clientRecords(l0)); n != 3 {
+		t.Fatalf("leader log has %d published records, want 3", n)
 	}
 	l1, err := storage.ReadAll(filepath.Join(h.dir, "data", "b1"))
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	if len(l1) >= 3 {
-		t.Fatalf("blocked follower 1 has %d records, want fewer than 3", len(l1))
+	if n := len(clientRecords(l1)); n >= 3 {
+		t.Fatalf("blocked follower 1 has %d published records, want fewer than 3", n)
 	}
 
 	h.Heal()
@@ -200,8 +207,8 @@ func TestBlockedLinkCatchUp(t *testing.T) {
 			t.Fatalf("broker %d's log differs from the leader's after healing", 1+i)
 		}
 	}
-	if len(logs[1]) != 3 {
-		t.Fatalf("follower 1 caught up to %d records, want 3", len(logs[1]))
+	if n := len(clientRecords(logs[1])); n != 3 {
+		t.Fatalf("follower 1 caught up to %d published records, want 3", n)
 	}
 }
 
@@ -230,8 +237,8 @@ func TestBlockedAckLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(l1) != 2 {
-		t.Fatalf("follower 1 holds %d records, want 2: the block should stop only its acks", len(l1))
+	if n := len(clientRecords(l1)); n != 2 {
+		t.Fatalf("follower 1 holds %d published records, want 2: the block should stop only its acks", n)
 	}
 
 	h.Heal()
@@ -244,7 +251,7 @@ func TestBlockedAckLink(t *testing.T) {
 		}
 	}
 	var got []string
-	for _, r := range logs[0] {
+	for _, r := range clientRecords(logs[0]) {
 		got = append(got, string(r.Data))
 	}
 	if want := []string{"first", "unacked", "after"}; !reflect.DeepEqual(got, want) {
@@ -298,7 +305,7 @@ func TestClientLinkBlocked(t *testing.T) {
 		}
 	}
 	var got []string
-	for _, r := range logs[0] {
+	for _, r := range clientRecords(logs[0]) {
 		got = append(got, string(r.Data))
 	}
 	if want := []string{"before", "other", "after"}; !reflect.DeepEqual(got, want) {

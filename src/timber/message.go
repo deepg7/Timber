@@ -104,6 +104,11 @@ type NotLeader struct {
 // NoLeader is the Leader value while no leader is known or appointed.
 const NoLeader = -1
 
+// EpochTopic is the reserved topic of the record a broker appends when it
+// takes over as leader. Brokers refuse client publishes and reads that
+// name it.
+const EpochTopic = "__epoch__"
+
 // Heartbeat is sent by the controller to every broker at a fixed interval.
 // It names the current epoch and its leader by broker ID, or NoLeader
 // while the controller is choosing one. A broker saves a newer epoch to

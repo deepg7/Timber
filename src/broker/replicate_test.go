@@ -43,13 +43,14 @@ func newCluster(t *testing.T, n int) *cluster {
 	return c
 }
 
-// start runs broker i. Broker 0 is the fixed leader.
+// start runs broker i and sends it the heartbeat the controller would:
+// epoch 1, led by broker 0. Broker 0's epoch-start record is at position 0.
 func (c *cluster) start(i int) {
 	c.t.Helper()
 	if c.b[i] != nil {
 		return
 	}
-	b, err := New(i, 0, c.peers, c.dirs[i], time.Second, "", 0)
+	b, err := New(i, c.peers, c.dirs[i], time.Second, "", 0)
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -58,6 +59,7 @@ func (c *cluster) start(i int) {
 	c.stops[i] = stop
 	go b.Serve(c.l[i])
 	c.t.Cleanup(func() { stop.Do(func() { b.Close() }) })
+	heartbeat(c.t, c.peers[i], 1, 0)
 }
 
 // stop stops broker i and frees its port, so a later start(i) brings a
@@ -161,8 +163,8 @@ func TestReplicationNeedsMajority(t *testing.T) {
 	conn.Close()
 
 	c.start(1) // majority: leader + one follower
-	if ack := c.publish(t, "orders", "r1"); ack.GlobalPos != 1 || ack.TopicNum != 1 {
-		t.Fatalf("ack %s#%d@%d, want orders#1@1", ack.Topic, ack.TopicNum, ack.GlobalPos)
+	if ack := c.publish(t, "orders", "r1"); ack.GlobalPos != 2 || ack.TopicNum != 1 {
+		t.Fatalf("ack %s#%d@%d, want orders#1@2", ack.Topic, ack.TopicNum, ack.GlobalPos)
 	}
 	conn, err = net.Dial("tcp", c.peers[0])
 	if err != nil {
@@ -191,13 +193,13 @@ func TestLogsIdenticalAfterLoad(t *testing.T) {
 	}
 	for k := range 25 {
 		topic := []string{"orders", "payments", "events"}[k%3]
-		if ack := c.publish(t, topic, fmt.Sprintf("rec-%d", k)); ack.GlobalPos != uint64(k) {
+		if ack := c.publish(t, topic, fmt.Sprintf("rec-%d", k)); ack.GlobalPos != uint64(k)+1 {
 			t.Fatalf("publish %d acked @%d", k, ack.GlobalPos)
 		}
 	}
 	c.waitSame(t, 5*time.Second)
-	if got := c.readAll(t, 0); len(got) != 25 {
-		t.Fatalf("leader log has %d records, want 25", len(got))
+	if got := c.readAll(t, 0); len(got) != 26 {
+		t.Fatalf("leader log has %d records, want 26: 25 publishes and the epoch-start record", len(got))
 	}
 }
 
@@ -223,8 +225,8 @@ func TestEmptyDirFollowerCatchesUp(t *testing.T) {
 func TestSingleBrokerStillWorks(t *testing.T) {
 	c := newCluster(t, 1)
 	c.start(0)
-	if ack := c.publish(t, "orders", "only"); ack.GlobalPos != 0 || ack.TopicNum != 0 {
-		t.Fatalf("ack %s#%d@%d, want orders#0@0", ack.Topic, ack.TopicNum, ack.GlobalPos)
+	if ack := c.publish(t, "orders", "only"); ack.GlobalPos != 1 || ack.TopicNum != 0 {
+		t.Fatalf("ack %s#%d@%d, want orders#0@1", ack.Topic, ack.TopicNum, ack.GlobalPos)
 	}
 	c.waitSame(t, time.Second)
 }
