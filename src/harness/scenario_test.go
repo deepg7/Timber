@@ -13,8 +13,8 @@ import (
 
 // Scenario tests run a seeded fault schedule against the workload and hold
 // the whole run to the checker. -short keeps one quick seed at 3 brokers;
-// scripts/scenarios.sh sweeps seeds through TIMBER_SEED, so the proposal's
-// seed counts run locally, not in CI.
+// scripts/scenarios.sh sweeps seeds through TIMBER_SEED, so the full seed
+// counts run locally, not in CI.
 
 // scenarioSeed returns TIMBER_SEED when set, else def, so a script can
 // sweep seeds without touching the test.
@@ -36,12 +36,13 @@ func jittered(rng *rand.Rand, from time.Duration) time.Duration {
 	return from + time.Duration(rng.Intn(500))*time.Millisecond
 }
 
-// TestScenario13: crash a publisher mid-publish and start a replacement
+// TestPublisherCrashAndResend: crash a publisher mid-publish and start a replacement
 // with a new publisher ID, then freeze the leader past the clients'
 // request timeout, so in-flight publishes are resent and the originals
 // are stored too. The checker must see every duplicate covered by a
-// resend event, and the final logs identical (S4, S5, S6).
-func TestScenario13(t *testing.T) {
+// resend event, and the final logs identical: durability, real-time order
+// and no invented records.
+func TestPublisherCrashAndResend(t *testing.T) {
 	seed := scenarioSeed(t, 13)
 	h := Start(t, 3, seed)
 	stop := h.StartWorkload()
@@ -89,10 +90,11 @@ func TestScenario13(t *testing.T) {
 	}
 }
 
-// TestScenario14: kill a reader after it received records but before it
+// TestReaderCrashBeforeSave: kill a reader after it received records but before it
 // saved them, then restart it from its file. It must resume exactly at its
-// saved positions (S7), and the final logs stay identical.
-func TestScenario14(t *testing.T) {
+// saved positions (resume without gaps), and the final logs stay
+// identical.
+func TestReaderCrashBeforeSave(t *testing.T) {
 	seed := scenarioSeed(t, 14)
 	h := Start(t, 3, seed)
 	stop := h.StartWorkload()

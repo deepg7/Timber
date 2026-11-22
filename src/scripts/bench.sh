@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# bench.sh runs the benchmark sweeps of the proposal's evaluation plan:
-# B1 over 1, 3 and 5 brokers with 100 B, 1 KB and 10 KB records (every
-# broker-to-broker message gets 0.5 ms of delay, standing in for the
-# network), the B1 slowed series on 3 brokers with one follower's links
-# delayed 5 ms per message, and B2's sweep of 1 to 16 publishers at the
-# reference load with delivery latency. It prints CSV: a header, then one
+# bench.sh runs the benchmark sweeps: the replication benchmark over 1, 3
+# and 5 brokers with 100 B, 1 KB and 10 KB records (every broker-to-broker
+# message gets 0.5 ms of delay, standing in for the network), its slowed
+# series on 3 brokers with one follower's links delayed 5 ms per message,
+# and the publisher sweep of 1 to 16 publishers at the reference load with
+# delivery latency. It prints CSV: a header, then one
 # row per run.
 #
 #   bench.sh [duration]   measure each run for duration (default 30s)
@@ -45,7 +45,7 @@ for n in 1 3 5; do
 		done
 	done
 
-	# The B1 slowed series: follower 1's links get 5 ms per message, so
+	# The slowed series: follower 1's links get 5 ms per message, so
 	# publish latency should follow the faster followers, not the slow one.
 	if ((n == 3)); then
 		echo "{$rules},\"b0->b1\":{\"delay\":\"5ms\"},\"b1->b0\":{\"delay\":\"5ms\"}" >"$root/rules.json"
@@ -60,9 +60,9 @@ for n in 1 3 5; do
 	"$scripts/cluster.sh" stop
 done
 
-# B2: 1 to 16 publishers at the reference load (3 brokers, 1 KB records,
-# 100 records/s in total), with a waiting reader measuring delivery
-# latency, which is L1(a)'s number.
+# The publisher sweep: 1 to 16 publishers at the reference load (3
+# brokers, 1 KB records, 100 records/s in total), with a waiting reader
+# measuring delivery latency, the number the delivery-time limit bounds.
 "$scripts/cluster.sh" start 3 >/dev/null
 peers=127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
 echo '{"b0->b1":{"delay":"500us"},"b1->b0":{"delay":"500us"},"b0->b2":{"delay":"500us"},"b2->b0":{"delay":"500us"},"b1->b2":{"delay":"500us"},"b2->b1":{"delay":"500us"}}' >"$root/rules.json"

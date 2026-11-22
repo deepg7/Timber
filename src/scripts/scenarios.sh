@@ -1,7 +1,7 @@
 #!/bin/sh
 # Sweeps seeds for one scenario test, printing pass or fail per seed, so the
-# proposal's seed counts run locally instead of in CI:
-#   src/scripts/scenarios.sh TestScenario13 100
+# full seed counts run locally instead of in CI:
+#   src/scripts/scenarios.sh TestPublisherCrashAndResend 100
 # The seed rides in TIMBER_SEED, which the scenario tests read.
 set -e
 cd "$(dirname "$0")/.."
