@@ -19,6 +19,7 @@ interface Stats {
   revenueCents: number;
   leader: number;
   brokers: number;
+  leaderDown: boolean;
   lastOrderAt: number;
   asOf: string;
 }
@@ -51,6 +52,7 @@ const BLANK: Stats = {
   revenueCents: 0,
   leader: 0,
   brokers: 3,
+  leaderDown: false,
   lastOrderAt: 0,
   asOf: "",
 };
@@ -62,6 +64,7 @@ export default function App() {
   const [live, setLive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
+  const [filter, setFilter] = useState<"all" | ShopEvent["stage"]>("all");
 
   const loadStats = () =>
     fetch("/api/stats").then((r) => r.json()).then(setStats).catch(() => {});
@@ -103,6 +106,9 @@ export default function App() {
       setBusy(false);
     }
   };
+
+  const act = (a: "kill" | "restart") =>
+    fetch(`/api/leader/${a}`, { method: "POST" }).then(loadStats).catch(() => {});
 
   const stall = stats.orders > 0 && now - stats.lastOrderAt > 3000;
   const balanced =
@@ -167,9 +173,12 @@ export default function App() {
         <button onClick={runReplay} disabled={busy}>
           {busy ? "Replaying…" : "Replay payments"}
         </button>
-        <p className="hint">
-          Crash the leader: ./cluster.sh kill 0, then ./cluster.sh restart 0
-        </p>
+        <button className="danger" onClick={() => act("kill")} disabled={stats.leaderDown}>
+          {stats.leaderDown ? "Leader is down" : "Crash the leader"}
+        </button>
+        <button onClick={() => act("restart")} disabled={!stats.leaderDown}>
+          Restart leader
+        </button>
       </section>
 
       {replay && (
@@ -190,8 +199,19 @@ export default function App() {
       )}
 
       <section className="feed" aria-label="Live events">
-        {feed.length === 0 && <p className="empty">No events yet — place an order.</p>}
-        {feed.map((ev, i) => (
+        <div className="filters">
+          {(["all", "orders", "payments", "shipments"] as const).map((f) => (
+            <button key={f} className={filter === f ? "filter on" : "filter"} onClick={() => setFilter(f)}>
+              {f}
+            </button>
+          ))}
+        </div>
+        {feed.filter((ev) => filter === "all" || ev.stage === filter).length === 0 && (
+          <p className="empty">No events yet — place an order.</p>
+        )}
+        {feed
+          .filter((ev) => filter === "all" || ev.stage === filter)
+          .map((ev, i) => (
           <div key={`${ev.at}-${ev.orderId}-${i}`} className="row">
             <span className={`chip ${ev.stage}`}>
               <i className={`dot ${ev.stage}`} aria-hidden="true" />
@@ -202,9 +222,9 @@ export default function App() {
               {ev.item} <em>· {ev.topic}#{ev.topicNum} · global {ev.globalPos}</em>
             </span>
             <span className="amount">{money(ev.amountCents)}</span>
-            <time>{new Date(ev.at).toLocaleTimeString()}</time>
-          </div>
-        ))}
+              <time>{new Date(ev.at).toLocaleTimeString()}</time>
+            </div>
+          ))}
       </section>
     </main>
   );

@@ -159,6 +159,33 @@ button + button {
   border: 1px solid var(--line);
 }
 
+button.danger {
+  background: var(--payments);
+}
+
+.filters {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.filter {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--text-2);
+  padding: 2px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 999px;
+}
+
+.filter.on {
+  background: var(--card);
+  color: var(--text);
+  border-color: var(--text-2);
+}
+
 button:disabled {
   opacity: 0.6;
   cursor: default;

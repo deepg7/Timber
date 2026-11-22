@@ -26,6 +26,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -56,6 +57,7 @@ type stats struct {
 	RevenueCents  int64  `json:"revenueCents"`
 	Leader        int    `json:"leader"`
 	Brokers       int    `json:"brokers"`
+	LeaderDown    bool   `json:"leaderDown"`  // the dashboard crashed it via the button
 	LastOrderAt   int64  `json:"lastOrderAt"` // unix ms, for the stall banner
 	AsOf          string `json:"asOf"`        // last topic number seen, per topic
 }
@@ -79,6 +81,7 @@ func main() {
 	web := flag.String("web", "", "dashboard: dir of dashboard files to serve at /")
 	rate := flag.Float64("rate", 0, "checkout: orders per second; 0 means only on request")
 	leader := flag.Int("leader", 0, "dashboard: leader index shown (live once take-over lands)")
+	scripts := flag.String("scripts", "", "dashboard: scripts dir holding cluster.sh; enables the crash/restart-leader buttons")
 	state := flag.String("state", "", "dir for the readers' positions files; empty means never saved")
 	flag.Parse()
 
@@ -103,7 +106,7 @@ func main() {
 	case "analytics":
 		err = runAnalytics(ctx, addrs)
 	case "dashboard":
-		err = runDashboard(ctx, addrs, *addr, *web, *leader)
+		err = runDashboard(ctx, addrs, *addr, *web, *leader, *scripts)
 	default:
 		err = fmt.Errorf("unknown role %q", *role)
 	}
@@ -445,13 +448,14 @@ func dedupe(raw []order) (unique int64, revenueCents int64) {
 // (the broker merges them by global position) and serves the React
 // dashboard, its stats and its SSE feed. The counts come from the topics
 // themselves, so they are the whole run's numbers, not one process's.
-func runDashboard(ctx context.Context, addrs []string, addr, web string, leader int) error {
+func runDashboard(ctx context.Context, addrs []string, addr, web string, leader int, scripts string) error {
 	c := open("dashboard", addrs)
 	defer c.Close()
 
 	d := &dash{
 		leader:  leader,
 		brokers: len(addrs),
+		scripts: scripts,
 		subs:    map[chan event]struct{}{},
 		unique:  map[string]bool{},
 	}
@@ -461,6 +465,8 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, leader 
 	mux.HandleFunc("GET /api/events", d.handleEvents)
 	mux.HandleFunc("GET /api/replay", d.handleReplay(addrs))
 	mux.HandleFunc("POST /api/order", d.handleOrder(addrs))
+	mux.HandleFunc("POST /api/leader/kill", d.handleLeader("kill"))
+	mux.HandleFunc("POST /api/leader/restart", d.handleLeader("restart"))
 	if web != "" {
 		mux.Handle("/", http.FileServer(http.Dir(web)))
 	}
@@ -488,12 +494,14 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, leader 
 type dash struct {
 	leader  int
 	brokers int
+	scripts string // cluster.sh's dir; crash/restart buttons are off without it
 
-	mu     sync.Mutex
-	st     stats
-	last   map[string]uint64 // per topic: the last topic number seen
-	unique map[string]bool   // order IDs charged, for exactly-once
-	subs   map[chan event]struct{}
+	mu         sync.Mutex
+	st         stats
+	last       map[string]uint64 // per topic: the last topic number seen
+	unique     map[string]bool   // order IDs charged, for exactly-once
+	leaderDown bool
+	subs       map[chan event]struct{}
 }
 
 // apply folds one committed record into the counts and pushes the event.
@@ -544,6 +552,7 @@ func (d *dash) handleStats(w http.ResponseWriter, req *http.Request) {
 	d.mu.Unlock()
 	st.Leader = d.leader
 	st.Brokers = d.brokers
+	st.LeaderDown = d.leaderDown
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(st)
 }
@@ -619,6 +628,33 @@ func (d *dash) handleOrder(addrs []string) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(o)
+	}
+}
+
+// handleLeader crashes or restarts broker 0 through cluster.sh, so the
+// demo's crash beat is a button instead of a second terminal.
+func (d *dash) handleLeader(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if d.scripts == "" {
+			http.Error(w, "dashboard started without -scripts", http.StatusNotImplemented)
+			return
+		}
+		root := os.Getenv("TIMBER_ROOT")
+		if root == "" {
+			root = "/tmp/timber"
+		}
+		cmd := exec.Command(filepath.Join(d.scripts, "cluster.sh"), action, "0")
+		cmd.Env = append(os.Environ(), "TIMBER_ROOT="+root)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			http.Error(w, fmt.Sprintf("%s: %s", err, string(out)), http.StatusInternalServerError)
+			return
+		}
+		d.mu.Lock()
+		d.leaderDown = action == "kill"
+		d.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	}
 }
 

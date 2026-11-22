@@ -59,7 +59,7 @@ sleep 1
 start payment -state "$state"
 start shipping -state "$state"
 start email -state "$state"
-start dashboard -addr :8080 -web "$web/dist" -state "$state"
+start dashboard -addr :8080 -web "$web/dist" -state "$state" -scripts "$scripts"
 sleep 1
 start checkout -rate "$rate"
 
