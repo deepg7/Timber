@@ -3,6 +3,8 @@ package broker
 import (
 	"bytes"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -275,6 +277,86 @@ func TestLargeRecordsSpanBatches(t *testing.T) {
 				t.Fatalf("got big#%d, want big#%d", r.TopicNum, next)
 			}
 			next++
+		}
+	}
+}
+
+// frame sends msg with header h on conn and returns the reply's header and
+// message.
+func frame(t *testing.T, conn net.Conn, h timber.Header, msg timber.Message) (timber.Header, timber.Message) {
+	t.Helper()
+	if err := timber.WriteFrame(conn, h, msg); err != nil {
+		t.Fatal(err)
+	}
+	rh, reply, err := timber.ReadFrame(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rh, reply
+}
+
+// TestSkipsRepeatedRequest sends a publish, a copy of it with the same ID,
+// and a second publish. The copy must not be stored or answered, and each
+// reply must carry its request's ID.
+func TestSkipsRepeatedRequest(t *testing.T) {
+	addr := startLeader(t, time.Second)
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	first := &timber.Publish{Topic: "orders", Data: []byte("a"), PublisherID: "pub-1", Seq: 0}
+	if h, _ := frame(t, conn, timber.Header{ID: 1}, first); h.ID != 1 {
+		t.Fatalf("reply to request 1 carries ID %d", h.ID)
+	}
+	if err := timber.WriteFrame(conn, timber.Header{ID: 1}, first); err != nil {
+		t.Fatal(err)
+	}
+	h, reply := frame(t, conn, timber.Header{ID: 2}, &timber.Publish{Topic: "orders", Data: []byte("b"), PublisherID: "pub-1", Seq: 1})
+	if ack, ok := reply.(*timber.PublishAck); !ok || h.ID != 2 || ack.GlobalPos != 1 {
+		t.Fatalf("second publish: got ID %d, %+v; want ID 2 and global position 1", h.ID, reply)
+	}
+	if recs := read(t, addr, map[string]uint64{"orders": 0}, 0); len(recs) != 2 {
+		t.Fatalf("log holds %d records, want 2: the copy was stored", len(recs))
+	}
+}
+
+// TestRepliesFollowFaultRules blocks the link from the broker to one
+// sender: that sender gets no reply, and another sender still does.
+func TestRepliesFollowFaultRules(t *testing.T) {
+	rules := filepath.Join(t.TempDir(), "rules.json")
+	if err := os.WriteFile(rules, []byte(`{"b0->cut":{"block":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := New(0, 0, []string{ln.Addr().String()}, t.TempDir(), time.Second, rules, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go b.Serve(ln)
+	t.Cleanup(func() { b.Close() })
+
+	pub := &timber.Publish{Topic: "orders", Data: []byte("a"), PublisherID: "pub-1"}
+	for _, from := range []string{"cut", "open"} {
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := timber.WriteFrame(conn, timber.Header{ID: 1, From: from}, pub); err != nil {
+			t.Fatal(err)
+		}
+		conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		_, _, err = timber.ReadFrame(conn)
+		if from == "cut" && err == nil {
+			t.Error("a reply crossed the blocked link b0->cut")
+		}
+		if from == "open" && err != nil {
+			t.Errorf("no reply on the open link b0->open: %v", err)
 		}
 	}
 }

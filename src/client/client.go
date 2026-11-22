@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"p3/faultnet"
 	"p3/timber"
 )
 
@@ -37,6 +38,13 @@ type Options struct {
 	// Deadline is how long an operation keeps retrying after its first
 	// failed attempt before it returns an error. Default 10 s.
 	Deadline time.Duration
+
+	// Faults, if set, carries every request, so the fault rules for the
+	// links <name>->b<i> apply to them, where name is what Faults sends as
+	// and b<i> is the broker's place in the address list. Requests carry
+	// name too, and brokers apply the rules for b<i>-><name> to their
+	// replies. The caller closes Faults after the Client.
+	Faults *faultnet.Net
 
 	// MaxRecords caps how many records one read returns. 0 lets the broker
 	// choose.
@@ -85,7 +93,7 @@ func New(brokers []string, opts Options) (*Client, error) {
 		brokers: brokers,
 		opts:    opts,
 		id:      rand.Text(),
-		pub:     newCaller(brokers, opts.Deadline),
+		pub:     newCaller(brokers, opts.Deadline, opts.Faults),
 	}, nil
 }
 
@@ -133,7 +141,7 @@ func (c *Client) NewReader(from map[string]uint64) *Reader {
 	if positions == nil {
 		positions = map[string]uint64{} // Next writes to it
 	}
-	return &Reader{c: c, positions: positions, read: newCaller(c.brokers, c.opts.Deadline)}
+	return &Reader{c: c, positions: positions, read: newCaller(c.brokers, c.opts.Deadline, c.opts.Faults)}
 }
 
 // Resume returns a Reader that continues right after the records the

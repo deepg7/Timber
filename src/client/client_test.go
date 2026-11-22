@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"p3/faultnet"
 	"p3/timber"
 )
 
@@ -20,6 +21,13 @@ import (
 // reply hangs up without answering, like a broker that crashed mid-request.
 // It returns the broker's address.
 func fakeBroker(t *testing.T, handle func(timber.Message) timber.Message) string {
+	t.Helper()
+	return fakeBrokerCopies(t, 1, handle)
+}
+
+// fakeBrokerCopies is fakeBroker sending each reply copies times, like a
+// link that duplicates every reply.
+func fakeBrokerCopies(t *testing.T, copies int, handle func(timber.Message) timber.Message) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -35,7 +43,7 @@ func fakeBroker(t *testing.T, handle func(timber.Message) timber.Message) string
 			go func() {
 				defer conn.Close()
 				for {
-					req, err := timber.ReadMessage(conn)
+					h, req, err := timber.ReadFrame(conn)
 					if err != nil {
 						return
 					}
@@ -43,8 +51,10 @@ func fakeBroker(t *testing.T, handle func(timber.Message) timber.Message) string
 					if resp == nil {
 						return
 					}
-					if err := timber.WriteMessage(conn, resp); err != nil {
-						return
+					for range copies {
+						if err := timber.WriteFrame(conn, timber.Header{ID: h.ID}, resp); err != nil {
+							return
+						}
 					}
 				}
 			}()
@@ -307,5 +317,42 @@ func TestNextStopsOnCancel(t *testing.T) {
 	}
 	if took := time.Since(start); took > time.Second {
 		t.Errorf("Next took %v to stop, want about 100ms", took)
+	}
+}
+
+// TestSkipsDuplicatedReply has a broker whose every reply arrives twice.
+// Each publish must get its own ack, not the copy of the one before.
+func TestSkipsDuplicatedReply(t *testing.T) {
+	var log publishLog
+	c := newClient(t, []string{fakeBrokerCopies(t, 2, leader(&log))}, Options{})
+	for want := range uint64(3) {
+		ack, err := c.Publish(context.Background(), "orders", []byte("x"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ack.GlobalPos != want {
+			t.Fatalf("publish %d got the ack for position %d", want, ack.GlobalPos)
+		}
+	}
+}
+
+// TestFaultsApplyToRequests blocks the link pub->b0, so the publish goes
+// to b1 instead and b0 never sees it.
+func TestFaultsApplyToRequests(t *testing.T) {
+	rules := filepath.Join(t.TempDir(), "rules.json")
+	if err := os.WriteFile(rules, []byte(`{"pub->b0":{"block":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	faults := faultnet.New("pub", rules, 1)
+	t.Cleanup(faults.Close)
+
+	var blocked, open publishLog
+	brokers := []string{fakeBroker(t, leader(&blocked)), fakeBroker(t, leader(&open))}
+	c := newClient(t, brokers, Options{RequestTimeout: 200 * time.Millisecond, Faults: faults})
+	if _, err := c.Publish(context.Background(), "orders", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if b, o := len(blocked.get()), len(open.get()); b != 0 || o != 1 {
+		t.Fatalf("b0 got %d publishes and b1 got %d; want 0 and 1", b, o)
 	}
 }
