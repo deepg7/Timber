@@ -15,11 +15,12 @@ interface Stats {
   orders: number;
   payments: number;
   shipments: number;
+  uniqueCharges: number;
+  revenueCents: number;
   leader: number;
   brokers: number;
-  publishing: boolean;
-  paymentPos: Record<string, number>;
-  shippingPos: Record<string, number>;
+  lastOrderAt: number;
+  asOf: string;
 }
 
 interface Replay {
@@ -46,11 +47,12 @@ const BLANK: Stats = {
   orders: 0,
   payments: 0,
   shipments: 0,
+  uniqueCharges: 0,
+  revenueCents: 0,
   leader: 0,
   brokers: 3,
-  publishing: true,
-  paymentPos: {},
-  shippingPos: {},
+  lastOrderAt: 0,
+  asOf: "",
 };
 
 export default function App() {
@@ -59,6 +61,7 @@ export default function App() {
   const [replay, setReplay] = useState<Replay | null>(null);
   const [live, setLive] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [now, setNow] = useState(Date.now());
 
   const loadStats = () =>
     fetch("/api/stats").then((r) => r.json()).then(setStats).catch(() => {});
@@ -66,23 +69,18 @@ export default function App() {
   useEffect(() => {
     loadStats();
     const poll = setInterval(loadStats, 2000);
-
+    const tick = setInterval(() => setNow(Date.now()), 1000);
     const es = new EventSource("/api/events");
     es.onopen = () => setLive(true);
     es.onerror = () => setLive(false);
     es.onmessage = (m) => {
       const ev: ShopEvent = JSON.parse(m.data);
       setLive(true);
-      setStats((s) => ({
-        ...s,
-        orders: ev.stage === "orders" ? s.orders + 1 : s.orders,
-        payments: ev.stage === "payments" ? s.payments + 1 : s.payments,
-        shipments: ev.stage === "shipments" ? s.shipments + 1 : s.shipments,
-      }));
       setFeed((f) => [ev, ...f].slice(0, 30));
     };
     return () => {
       clearInterval(poll);
+      clearInterval(tick);
       es.close();
     };
   }, []);
@@ -106,8 +104,11 @@ export default function App() {
     }
   };
 
-  const stall = live && !stats.publishing;
-  const dupes = replay ? replay.paymentsSeen - replay.uniqueOrders : 0;
+  const stall = stats.orders > 0 && now - stats.lastOrderAt > 3000;
+  const balanced =
+    stats.orders > 0 &&
+    stats.orders === stats.uniqueCharges &&
+    stats.orders === stats.shipments;
 
   return (
     <main className="viz">
@@ -126,8 +127,9 @@ export default function App() {
 
       {stall && (
         <section className="stall" role="alert">
-          ⚠ Leader down — publishes are stalled. Acked records stay in the
-          log; orders resume when the leader returns.
+          ⚠ No new orders for 3s — publishes are stalled (the leader is
+          down?). Acked records stay in the log; orders resume when it
+          recovers.
         </section>
       )}
 
@@ -144,15 +146,19 @@ export default function App() {
       </section>
 
       <p className="readers">
-        payment reader at{" "}
-        <strong>
-          orders#{stats.paymentPos.orders?.toLocaleString() ?? 0}
-        </strong>{" "}
-        · shipping reader at{" "}
-        <strong>
-          payments#{stats.shippingPos.payments?.toLocaleString() ?? 0}
-        </strong>
+        log read through {stats.asOf || "…"} · revenue{" "}
+        <strong>{money(stats.revenueCents)}</strong>
       </p>
+
+      <section className={balanced ? "check ok" : "check"} role="status">
+        {stats.orders === 0
+          ? "waiting for the first order…"
+          : balanced
+            ? `✓ every order charged and shipped exactly once (${stats.orders})`
+            : `in flight: ${stats.orders - stats.uniqueCharges} uncharged, ${
+                stats.orders - stats.shipments
+              } unshipped`}
+      </section>
 
       <section className="controls">
         <button onClick={placeOrder} disabled={stall}>
@@ -168,9 +174,10 @@ export default function App() {
 
       {replay && (
         <section className="replay" role="status">
-          {dupes > 0 && (
+          {replay.paymentsSeen > replay.uniqueOrders && (
             <p className="chip">
-              ⚠ {dupes} duplicate charge{dupes === 1 ? "" : "s"} removed
+              ⚠ {replay.paymentsSeen - replay.uniqueOrders} duplicate charge
+              {replay.paymentsSeen - replay.uniqueOrders === 1 ? "" : "s"} removed
             </p>
           )}
           <p>
