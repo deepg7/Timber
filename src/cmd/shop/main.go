@@ -80,6 +80,8 @@ type shop struct {
 
 	mu            sync.Mutex
 	st            stats
+	start         int64 // unix millis at startup; order IDs carry it
+	seq           int64
 	subs          map[chan event]struct{}
 	checkout      *client.Client
 	payment       *client.Client
@@ -147,6 +149,7 @@ func newShop(addrs []string, leader int, state string) *shop {
 		addrs:    addrs,
 		leader:   leader,
 		state:    state,
+		start:    time.Now().UnixMilli(),
 		subs:     map[chan event]struct{}{},
 		checkout: open("checkout"),
 		payment:  open("payment"),
@@ -317,10 +320,13 @@ func (s *shop) autoStream(ctx context.Context, rate float64) {
 
 // place publishes one order and records the event. The client retries
 // inside Publish, so a crash mid-send can store one order ID twice — the
-// replay is what proves the final numbers survive that.
+// replay is what proves the final numbers survive that. The ID carries the
+// process's start time, so a restarted shop (or a second one) never
+// reissues another's IDs.
 func (s *shop) place(ctx context.Context, o order) (order, error) {
 	s.mu.Lock()
-	o.OrderID = fmt.Sprintf("o-%d", s.st.Orders+1)
+	s.seq++
+	o.OrderID = fmt.Sprintf("o-%d-%d", s.start, s.seq)
 	s.mu.Unlock()
 	b, err := json.Marshal(o)
 	if err != nil {
