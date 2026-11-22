@@ -10,6 +10,7 @@
   --orders: #3987e5;
   --payments: #d95926;
   --shipments: #199e70;
+  --warning: #c98500;
 }
 
 * {
@@ -114,6 +115,26 @@ h1 {
   background: var(--shipments);
 }
 
+.stall {
+  border: 1px solid var(--warning);
+  color: var(--warning);
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin: 16px 0 0;
+  font-size: 14px;
+}
+
+.readers {
+  color: var(--text-2);
+  font-size: 13px;
+  margin: 12px 0 0;
+}
+
+.readers strong {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
 .controls {
   display: flex;
   align-items: center;
@@ -203,6 +224,19 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+.row .what {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.row .what em {
+  font-style: normal;
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
 .row .amount,
 .row time {
   text-align: right;
@@ -223,7 +257,7 @@ button:disabled {
     grid-template-columns: 100px 1fr 70px;
   }
 
-  .row .item,
+  .row .what em,
   .row time {
     display: none;
   }

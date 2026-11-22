@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"p3/client"
+	"p3/timber"
 )
 
 // order is the payload on the orders topic, and the fields payments and
@@ -48,6 +49,15 @@ type stats struct {
 	Shipments int64 `json:"shipments"`
 	Leader    int   `json:"leader"`
 	Brokers   int   `json:"brokers"`
+	// Publishing is the checkout's own view of the cluster: false while
+	// publishes are failing, which on today's fixed-leader cluster means
+	// the leader is down.
+	Publishing bool `json:"publishing"`
+	// PaymentPos and ShippingPos are the consumers' saved positions: the
+	// topic numbers they will read next, which freeze in a crash and
+	// resume from the same spot.
+	PaymentPos  map[string]uint64 `json:"paymentPos"`
+	ShippingPos map[string]uint64 `json:"shippingPos"`
 }
 
 // event is one thing that just happened, pushed to the dashboard over SSE.
@@ -57,6 +67,9 @@ type event struct {
 	Item        string `json:"item,omitempty"`
 	AmountCents int64  `json:"amountCents"`
 	At          int64  `json:"at"` // unix milliseconds
+	Topic       string `json:"topic"`
+	TopicNum    uint64 `json:"topicNum"`
+	GlobalPos   uint64 `json:"globalPos"`
 }
 
 // shop holds the services and the dashboard's view of them.
@@ -65,12 +78,14 @@ type shop struct {
 	leader int
 	state  string
 
-	mu       sync.Mutex
-	st       stats
-	subs     map[chan event]struct{}
-	checkout *client.Client
-	payment  *client.Client
-	shipping *client.Client
+	mu            sync.Mutex
+	st            stats
+	subs          map[chan event]struct{}
+	checkout      *client.Client
+	payment       *client.Client
+	shipping      *client.Client
+	paymentReader *client.Reader
+	shipReader    *client.Reader
 }
 
 func main() {
@@ -155,6 +170,9 @@ func (s *shop) runLoops(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	s.paymentReader, s.shipReader = pr, sr
+	s.mu.Unlock()
 	go s.chargeLoop(ctx, pr, path)
 	go s.shipLoop(ctx, sr, spath)
 	return nil
@@ -178,57 +196,85 @@ func (s *shop) reader(c *client.Client, topic, name string) (*client.Reader, str
 }
 
 // chargeLoop reads orders, charges (a short sleep) and publishes payments.
-// A crash between the publish and the saved position replays the charge,
-// which is exactly the duplicate the replay at the end removes.
+// A failed publish does not kill the loop: the batch is retried whole, and
+// a record that published before the failure publishes again — the
+// duplicate the replay's dedupe removes. The position is saved only after
+// a clean batch, so a crash between publish and save replays the charge
+// the same way.
 func (s *shop) chargeLoop(ctx context.Context, r *client.Reader, path string) {
+	down := false
 	for {
 		recs, err := r.Next(ctx)
 		if err != nil {
 			return
 		}
-		charged := 0
-		for _, rec := range recs {
-			var o order
-			if json.Unmarshal(rec.Data, &o) != nil || o.OrderID == "" {
-				continue
-			}
-			time.Sleep(150 * time.Millisecond) // the charge
-			b, _ := json.Marshal(o)
-			if _, err := s.payment.Publish(ctx, "payments", b); err != nil {
-				return
-			}
-			s.count("payments", o)
-			charged++
+		if !s.chargeBatch(ctx, recs, &down) {
+			time.Sleep(time.Second) // the cluster is stalled; try the batch again
+			continue
 		}
-		if charged > 0 {
-			s.save(r, path, "payment")
-		}
+		down = false
+		s.save(r, path, "payment")
 	}
+}
+
+func (s *shop) chargeBatch(ctx context.Context, recs []timber.Record, down *bool) bool {
+	for _, rec := range recs {
+		var o order
+		if json.Unmarshal(rec.Data, &o) != nil || o.OrderID == "" {
+			continue
+		}
+		time.Sleep(150 * time.Millisecond) // the charge
+		b, _ := json.Marshal(o)
+		ack, err := s.payment.Publish(ctx, "payments", b)
+		if err != nil {
+			s.stall(down, "payment")
+			return false
+		}
+		s.count("payments", o, ack)
+	}
+	return true
 }
 
 // shipLoop reads payments and publishes shipments.
 func (s *shop) shipLoop(ctx context.Context, r *client.Reader, path string) {
+	down := false
 	for {
 		recs, err := r.Next(ctx)
 		if err != nil {
 			return
 		}
-		shipped := 0
-		for _, rec := range recs {
-			var o order
-			if json.Unmarshal(rec.Data, &o) != nil || o.OrderID == "" {
-				continue
-			}
-			b, _ := json.Marshal(order{OrderID: o.OrderID, Item: o.Item})
-			if _, err := s.shipping.Publish(ctx, "shipments", b); err != nil {
-				return
-			}
-			s.count("shipments", o)
-			shipped++
+		if !s.shipBatch(ctx, recs, &down) {
+			time.Sleep(time.Second)
+			continue
 		}
-		if shipped > 0 {
-			s.save(r, path, "shipping")
+		down = false
+		s.save(r, path, "shipping")
+	}
+}
+
+func (s *shop) shipBatch(ctx context.Context, recs []timber.Record, down *bool) bool {
+	for _, rec := range recs {
+		var o order
+		if json.Unmarshal(rec.Data, &o) != nil || o.OrderID == "" {
+			continue
 		}
+		b, _ := json.Marshal(order{OrderID: o.OrderID, Item: o.Item})
+		ack, err := s.shipping.Publish(ctx, "shipments", b)
+		if err != nil {
+			s.stall(down, "shipping")
+			return false
+		}
+		s.count("shipments", o, ack)
+	}
+	return true
+}
+
+// stall logs the start of a publish outage once per loop, so a dead leader
+// floods neither the log nor the terminal.
+func (s *shop) stall(down *bool, who string) {
+	if !*down {
+		*down = true
+		log.Printf("shop: %s: publishes failing; retrying", who)
 	}
 }
 
@@ -242,7 +288,9 @@ func (s *shop) save(r *client.Reader, path, name string) {
 }
 
 // autoStream places an order every 1/rate seconds until ctx is done, so
-// demo.sh can stream orders without the dashboard asking.
+// demo.sh can stream orders without the dashboard asking. A failed
+// publish waits and retries, so streaming resumes on its own when the
+// cluster recovers.
 func (s *shop) autoStream(ctx context.Context, rate float64) {
 	items := []order{
 		{Item: "latte", AmountCents: 450},
@@ -251,6 +299,7 @@ func (s *shop) autoStream(ctx context.Context, rate float64) {
 	}
 	d := time.Duration(float64(time.Second) / rate)
 	i := 0
+	down := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -258,8 +307,10 @@ func (s *shop) autoStream(ctx context.Context, rate float64) {
 		case <-time.After(d):
 		}
 		if _, err := s.place(ctx, items[i%len(items)]); err != nil {
-			return
+			s.stall(&down, "checkout")
+			continue
 		}
+		down = false
 		i++
 	}
 }
@@ -275,16 +326,24 @@ func (s *shop) place(ctx context.Context, o order) (order, error) {
 	if err != nil {
 		return o, err
 	}
-	if _, err := s.checkout.Publish(ctx, "orders", b); err != nil {
+	ack, err := s.checkout.Publish(ctx, "orders", b)
+	s.mu.Lock()
+	s.st.Publishing = err == nil
+	s.mu.Unlock()
+	if err != nil {
 		return o, err
 	}
-	s.count("orders", o)
+	s.count("orders", o, ack)
 	return o, nil
 }
 
 // count bumps one stage's counter and pushes the event to the dashboard.
-func (s *shop) count(stage string, o order) {
-	ev := event{Stage: stage, OrderID: o.OrderID, Item: o.Item, AmountCents: o.AmountCents, At: time.Now().UnixMilli()}
+func (s *shop) count(stage string, o order, ack timber.PublishAck) {
+	ev := event{
+		Stage: stage, OrderID: o.OrderID, Item: o.Item,
+		AmountCents: o.AmountCents, At: time.Now().UnixMilli(),
+		Topic: ack.Topic, TopicNum: ack.TopicNum, GlobalPos: ack.GlobalPos,
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch stage {
@@ -324,9 +383,16 @@ func (s *shop) handleOrder(w http.ResponseWriter, req *http.Request) {
 func (s *shop) handleStats(w http.ResponseWriter, req *http.Request) {
 	s.mu.Lock()
 	st := s.st
+	payReader, shipReader := s.paymentReader, s.shipReader
 	s.mu.Unlock()
 	st.Leader = s.leader
 	st.Brokers = len(s.addrs)
+	if payReader != nil {
+		st.PaymentPos = payReader.Positions()
+	}
+	if shipReader != nil {
+		st.ShippingPos = shipReader.Positions()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(st)
 }

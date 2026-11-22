@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 interface ShopEvent {
   stage: "orders" | "payments" | "shipments";
@@ -6,6 +6,9 @@ interface ShopEvent {
   item?: string;
   amountCents: number;
   at: number;
+  topic: string;
+  topicNum: number;
+  globalPos: number;
 }
 
 interface Stats {
@@ -14,6 +17,9 @@ interface Stats {
   shipments: number;
   leader: number;
   brokers: number;
+  publishing: boolean;
+  paymentPos: Record<string, number>;
+  shippingPos: Record<string, number>;
 }
 
 interface Replay {
@@ -34,21 +40,34 @@ const ITEMS = [
   { item: "croissant", amountCents: 380 },
 ];
 
-const money = (cents: number) =>
-  `$${(cents / 100).toFixed(2)}`;
+const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+
+const BLANK: Stats = {
+  orders: 0,
+  payments: 0,
+  shipments: 0,
+  leader: 0,
+  brokers: 3,
+  publishing: true,
+  paymentPos: {},
+  shippingPos: {},
+};
 
 export default function App() {
-  const [stats, setStats] = useState<Stats>({ orders: 0, payments: 0, shipments: 0, leader: 0, brokers: 3 });
+  const [stats, setStats] = useState<Stats>(BLANK);
   const [feed, setFeed] = useState<ShopEvent[]>([]);
   const [replay, setReplay] = useState<Replay | null>(null);
   const [live, setLive] = useState(false);
   const [busy, setBusy] = useState(false);
-  const source = useRef<EventSource | null>(null);
+
+  const loadStats = () =>
+    fetch("/api/stats").then((r) => r.json()).then(setStats).catch(() => {});
 
   useEffect(() => {
-    fetch("/api/stats").then((r) => r.json()).then(setStats).catch(() => {});
+    loadStats();
+    const poll = setInterval(loadStats, 2000);
+
     const es = new EventSource("/api/events");
-    source.current = es;
     es.onopen = () => setLive(true);
     es.onerror = () => setLive(false);
     es.onmessage = (m) => {
@@ -62,7 +81,10 @@ export default function App() {
       }));
       setFeed((f) => [ev, ...f].slice(0, 30));
     };
-    return () => es.close();
+    return () => {
+      clearInterval(poll);
+      es.close();
+    };
   }, []);
 
   const placeOrder = async () => {
@@ -84,6 +106,9 @@ export default function App() {
     }
   };
 
+  const stall = live && !stats.publishing;
+  const dupes = replay ? replay.paymentsSeen - replay.uniqueOrders : 0;
+
   return (
     <main className="viz">
       <header>
@@ -99,6 +124,13 @@ export default function App() {
         </span>
       </header>
 
+      {stall && (
+        <section className="stall" role="alert">
+          ⚠ Leader down — publishes are stalled. Acked records stay in the
+          log; orders resume when the leader returns.
+        </section>
+      )}
+
       <section className="tiles">
         {STAGES.map(({ key, label }) => (
           <article key={key} className={`tile ${key}`}>
@@ -111,26 +143,39 @@ export default function App() {
         ))}
       </section>
 
+      <p className="readers">
+        payment reader at{" "}
+        <strong>
+          orders#{stats.paymentPos.orders?.toLocaleString() ?? 0}
+        </strong>{" "}
+        · shipping reader at{" "}
+        <strong>
+          payments#{stats.shippingPos.payments?.toLocaleString() ?? 0}
+        </strong>
+      </p>
+
       <section className="controls">
-        <button onClick={placeOrder}>Place order</button>
+        <button onClick={placeOrder} disabled={stall}>
+          Place order
+        </button>
         <button onClick={runReplay} disabled={busy}>
           {busy ? "Replaying…" : "Replay payments"}
         </button>
         <p className="hint">
-          Crash the leader from demo.sh: orders pause, then resume.
+          Crash the leader: ./cluster.sh kill 0, then ./cluster.sh restart 0
         </p>
       </section>
 
       {replay && (
         <section className="replay" role="status">
-          {replay.paymentsSeen > replay.uniqueOrders && (
+          {dupes > 0 && (
             <p className="chip">
-              ⚠ {replay.paymentsSeen - replay.uniqueOrders} duplicate charge
-              {replay.paymentsSeen - replay.uniqueOrders === 1 ? "" : "s"} removed
+              ⚠ {dupes} duplicate charge{dupes === 1 ? "" : "s"} removed
             </p>
           )}
           <p>
-            <strong>{replay.paymentsSeen}</strong> payments stored ·{" "}
+            Replayed <strong>payments #0 → #{replay.paymentsSeen - 1}</strong>{" "}
+            from the log: <strong>{replay.paymentsSeen}</strong> stored ·{" "}
             <strong>{replay.uniqueOrders}</strong> unique orders · revenue{" "}
             <strong>{money(replay.revenueCents)}</strong>
           </p>
@@ -146,7 +191,13 @@ export default function App() {
               {STAGES.find((s) => s.key === ev.stage)?.label}
             </span>
             <span className="id">{ev.orderId}</span>
-            <span className="item">{ev.item}</span>
+            <span className="what">
+              {ev.item}
+              <em>
+                {ev.topic}#{ev.topicNum.toLocaleString()} · global{" "}
+                {ev.globalPos.toLocaleString()}
+              </em>
+            </span>
             <span className="amount">{money(ev.amountCents)}</span>
             <time>{new Date(ev.at).toLocaleTimeString()}</time>
           </div>
