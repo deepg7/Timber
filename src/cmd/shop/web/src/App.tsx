@@ -1,0 +1,157 @@
+import { useEffect, useRef, useState } from "react";
+
+interface ShopEvent {
+  stage: "orders" | "payments" | "shipments";
+  orderId: string;
+  item?: string;
+  amountCents: number;
+  at: number;
+}
+
+interface Stats {
+  orders: number;
+  payments: number;
+  shipments: number;
+  leader: number;
+  brokers: number;
+}
+
+interface Replay {
+  paymentsSeen: number;
+  uniqueOrders: number;
+  revenueCents: number;
+}
+
+const STAGES: { key: ShopEvent["stage"]; label: string }[] = [
+  { key: "orders", label: "Orders" },
+  { key: "payments", label: "Payments" },
+  { key: "shipments", label: "Shipments" },
+];
+
+const ITEMS = [
+  { item: "latte", amountCents: 450 },
+  { item: "espresso", amountCents: 300 },
+  { item: "croissant", amountCents: 380 },
+];
+
+const money = (cents: number) =>
+  `$${(cents / 100).toFixed(2)}`;
+
+export default function App() {
+  const [stats, setStats] = useState<Stats>({ orders: 0, payments: 0, shipments: 0, leader: 0, brokers: 3 });
+  const [feed, setFeed] = useState<ShopEvent[]>([]);
+  const [replay, setReplay] = useState<Replay | null>(null);
+  const [live, setLive] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const source = useRef<EventSource | null>(null);
+
+  useEffect(() => {
+    fetch("/api/stats").then((r) => r.json()).then(setStats).catch(() => {});
+    const es = new EventSource("/api/events");
+    source.current = es;
+    es.onopen = () => setLive(true);
+    es.onerror = () => setLive(false);
+    es.onmessage = (m) => {
+      const ev: ShopEvent = JSON.parse(m.data);
+      setLive(true);
+      setStats((s) => ({
+        ...s,
+        orders: ev.stage === "orders" ? s.orders + 1 : s.orders,
+        payments: ev.stage === "payments" ? s.payments + 1 : s.payments,
+        shipments: ev.stage === "shipments" ? s.shipments + 1 : s.shipments,
+      }));
+      setFeed((f) => [ev, ...f].slice(0, 30));
+    };
+    return () => es.close();
+  }, []);
+
+  const placeOrder = async () => {
+    const pick = ITEMS[Math.floor(Math.random() * ITEMS.length)];
+    await fetch("/api/order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(pick),
+    });
+  };
+
+  const runReplay = async () => {
+    setBusy(true);
+    try {
+      const r = await fetch("/api/replay");
+      setReplay(await r.json());
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <main className="viz">
+      <header>
+        <div>
+          <h1>Timber Shop</h1>
+          <p className="cluster">
+            {stats.brokers} brokers · leader b{stats.leader}
+          </p>
+        </div>
+        <span className={live ? "live" : "live down"}>
+          <i aria-hidden="true" />
+          {live ? "live" : "reconnecting"}
+        </span>
+      </header>
+
+      <section className="tiles">
+        {STAGES.map(({ key, label }) => (
+          <article key={key} className={`tile ${key}`}>
+            <h2>
+              <i className={`dot ${key}`} aria-hidden="true" />
+              {label}
+            </h2>
+            <p className="count">{stats[key].toLocaleString()}</p>
+          </article>
+        ))}
+      </section>
+
+      <section className="controls">
+        <button onClick={placeOrder}>Place order</button>
+        <button onClick={runReplay} disabled={busy}>
+          {busy ? "Replaying…" : "Replay payments"}
+        </button>
+        <p className="hint">
+          Crash the leader from demo.sh: orders pause, then resume.
+        </p>
+      </section>
+
+      {replay && (
+        <section className="replay" role="status">
+          {replay.paymentsSeen > replay.uniqueOrders && (
+            <p className="chip">
+              ⚠ {replay.paymentsSeen - replay.uniqueOrders} duplicate charge
+              {replay.paymentsSeen - replay.uniqueOrders === 1 ? "" : "s"} removed
+            </p>
+          )}
+          <p>
+            <strong>{replay.paymentsSeen}</strong> payments stored ·{" "}
+            <strong>{replay.uniqueOrders}</strong> unique orders · revenue{" "}
+            <strong>{money(replay.revenueCents)}</strong>
+          </p>
+        </section>
+      )}
+
+      <section className="feed" aria-label="Live events">
+        {feed.length === 0 && <p className="empty">No events yet — place an order.</p>}
+        {feed.map((ev, i) => (
+          <div key={`${ev.at}-${ev.orderId}-${i}`} className="row">
+            <span className={`chip ${ev.stage}`}>
+              <i className={`dot ${ev.stage}`} aria-hidden="true" />
+              {STAGES.find((s) => s.key === ev.stage)?.label}
+            </span>
+            <span className="id">{ev.orderId}</span>
+            <span className="item">{ev.item}</span>
+            <span className="amount">{money(ev.amountCents)}</span>
+            <time>{new Date(ev.at).toLocaleTimeString()}</time>
+          </div>
+        ))}
+      </section>
+    </main>
+  );
+}
