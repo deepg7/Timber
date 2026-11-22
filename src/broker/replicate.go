@@ -18,11 +18,17 @@
 // first overlapping position with another epoch is where an old leader's
 // tail begins: the follower truncates its log there and stores the rest.
 // The follower acks only what it checked, never its full count.
+//
+// Every Append and Commit carries a request ID and the leader's name, so
+// the follower's acks go through the fault rules for the link back to the
+// leader, and the leader can tell the ack to its latest Append from a copy
+// the link delayed or duplicated.
 package broker
 
 import (
 	"fmt"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"p3/timber"
@@ -74,11 +80,23 @@ func (b *Broker) replicate(i int) {
 func (b *Broker) replicateConn(i int, conn net.Conn) error {
 	acks := make(chan uint64, 1)
 	errs := make(chan error, 2)
+	to := fmt.Sprintf("b%d", i)
+	var id uint64          // the ID of the last request sent on conn
+	var want atomic.Uint64 // the ID of the Append waiting for its ack
 
-	// Reader: forward AppendAcks; exit on any error or conn close.
+	// send writes msg with the next request ID and the leader's name.
+	send := func(msg timber.Message) error {
+		id++
+		return b.send(conn, to, timber.Header{ID: id, From: fmt.Sprintf("b%d", b.id)}, msg)
+	}
+
+	// Reader: forward the first ack to the latest Append; exit on any
+	// error or conn close. The epoch is checked first, so a refusal from a
+	// newer epoch always ends the connection, whatever its ID.
 	go func() {
+		var forwarded uint64
 		for {
-			msg, err := timber.ReadMessage(conn)
+			h, msg, err := timber.ReadFrame(conn)
 			if err != nil {
 				errs <- err
 				return
@@ -88,6 +106,13 @@ func (b *Broker) replicateConn(i int, conn net.Conn) error {
 				errs <- fmt.Errorf("broker: follower %d sent %T", i, msg)
 				return
 			}
+			// An ack to an earlier Append, or a second copy of this one's,
+			// is one the link delayed or duplicated. It says less than the
+			// follower knows now, and would take the place of the real ack.
+			if h.ID != want.Load() || h.ID == forwarded {
+				continue
+			}
+			forwarded = h.ID
 			select {
 			case acks <- ack.UpTo:
 			default:
@@ -102,7 +127,8 @@ func (b *Broker) replicateConn(i int, conn net.Conn) error {
 	for {
 		recs, prev := b.recordsSince(acked)
 		if len(recs) > 0 {
-			if err := b.send(conn, fmt.Sprintf("b%d", i), &timber.Append{Epoch: b.curEpoch(), PrevEpoch: prev, Records: recs}); err != nil {
+			want.Store(id + 1) // before sending, so the reader never sees the ack first
+			if err := send(&timber.Append{Epoch: b.curEpoch(), PrevEpoch: prev, Records: recs}); err != nil {
 				return err
 			}
 			select {
@@ -135,7 +161,7 @@ func (b *Broker) replicateConn(i int, conn net.Conn) error {
 		case <-commitCh:
 		case <-ticker.C:
 		}
-		if err := b.send(conn, fmt.Sprintf("b%d", i), &timber.Commit{Epoch: b.curEpoch(), UpTo: b.commitNow()}); err != nil {
+		if err := send(&timber.Commit{Epoch: b.curEpoch(), UpTo: b.commitNow()}); err != nil {
 			return err
 		}
 	}
