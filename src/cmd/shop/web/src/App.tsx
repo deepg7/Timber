@@ -76,7 +76,7 @@ export default function App() {
     es.onmessage = (m) => {
       const ev: ShopEvent = JSON.parse(m.data);
       setLive(true);
-      setFeed((f) => [ev, ...f].slice(0, 30));
+      setFeed((f) => [ev, ...f].slice(0, 40));
     };
     return () => {
       clearInterval(poll);
@@ -199,11 +199,7 @@ export default function App() {
             </span>
             <span className="id">{ev.orderId}</span>
             <span className="what">
-              {ev.item}
-              <em>
-                {ev.topic}#{ev.topicNum.toLocaleString()} · global{" "}
-                {ev.globalPos.toLocaleString()}
-              </em>
+              {ev.item} <em>· {ev.topic}#{ev.topicNum} · global {ev.globalPos}</em>
             </span>
             <span className="amount">{money(ev.amountCents)}</span>
             <time>{new Date(ev.at).toLocaleTimeString()}</time>

@@ -205,12 +205,18 @@ button:disabled {
 
 .row {
   display: grid;
-  grid-template-columns: 110px 70px 1fr 70px 90px;
+  grid-template-columns: 96px 108px minmax(0, 1fr) 64px 72px;
   gap: 10px;
-  align-items: center;
-  padding: 8px 14px;
+  align-items: baseline;
+  padding: 5px 14px;
   border-bottom: 1px solid var(--line);
-  font-size: 14px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.row > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .row:last-child {
@@ -224,9 +230,11 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+.row .id {
+  font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace;
+}
+
 .row .what {
-  display: flex;
-  flex-direction: column;
   min-width: 0;
 }
 
@@ -235,6 +243,11 @@ button:disabled {
   font-size: 12px;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
+  font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+.row .chip {
+  padding: 1px 8px;
 }
 
 .row .amount,
@@ -254,9 +267,10 @@ button:disabled {
   }
 
   .row {
-    grid-template-columns: 100px 1fr 70px;
+    grid-template-columns: 88px 1fr 64px;
   }
 
+  .row .id,
   .row .what em,
   .row time {
     display: none;

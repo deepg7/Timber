@@ -14,7 +14,7 @@ set -euo pipefail
 
 scripts=$(cd "$(dirname "$0")" && pwd)
 root=${TIMBER_ROOT:-/tmp/timber}
-rate=${1:-2}
+rate=${1:-1}
 web=$scripts/../cmd/shop/web
 state=$root/shop
 mkdir -p "$state"

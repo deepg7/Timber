@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -213,7 +214,9 @@ type publisher struct {
 func (p *publisher) place(ctx context.Context, o order) (order, error) {
 	p.mu.Lock()
 	p.seq++
-	o.OrderID = fmt.Sprintf("o-%d-%d", p.start, p.seq)
+	// Short and readable, but unique per process: the start second in
+	// base36, so a restarted checkout never reissues another's IDs.
+	o.OrderID = fmt.Sprintf("o-%s-%d", strconv.FormatInt(p.start/1000, 36), p.seq)
 	p.mu.Unlock()
 	b, err := json.Marshal(o)
 	if err != nil {
@@ -320,7 +323,7 @@ func shipBatch(ctx context.Context, c *client.Client, recs []timber.Record, ship
 		if json.Unmarshal(rec.Data, &o) != nil || o.OrderID == "" || shipped[o.OrderID] {
 			continue
 		}
-		b, _ := json.Marshal(order{OrderID: o.OrderID, Item: o.Item})
+		b, _ := json.Marshal(o)
 		if _, err := c.Publish(ctx, "shipments", b); err != nil {
 			stall(down, "shipping")
 			return false
