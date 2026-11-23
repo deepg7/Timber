@@ -6,9 +6,10 @@
 #   3. analytics replays payments from #0 and prints total revenue
 # The leader crash is the presenter's beat: the dashboard's Crash the
 # leader / Restart leader buttons drive it live.
-# The dashboard is at http://localhost:8080 throughout, and the script's
-# final check passes only if every order was charged exactly once and
-# shipped exactly once.
+# The dashboard is at http://localhost:8080 throughout, the final check
+# passes only if every order was charged exactly once and shipped exactly
+# once, and the stack stays up when the script ends - nothing times out
+# and nothing is killed behind your back (demo-stop.sh stops it).
 #
 #   demo.sh [rate]     orders per second (default 2)
 set -euo pipefail
@@ -26,18 +27,8 @@ pkill -f "bin/shop -role" >/dev/null 2>&1 || true
 sleep 0.3
 
 peers=127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
-keep=${KEEP:-0} # KEEP=1 leaves the cluster and services running after the demo
-stop_all() {
-	[ "$keep" = 1 ] && return
-	for f in "$root"/shop-*.pid; do
-		kill "$(cat "$f")" >/dev/null 2>&1 || true
-	done
-	# The pid files may be gone (cluster.sh start wipes $root); catch
-	# survivors by name so nothing is left behind.
-	pkill -f "bin/shop -role" >/dev/null 2>&1 || true
-	"$scripts/cluster.sh" stop >/dev/null 2>&1 || true
-}
-trap stop_all EXIT
+# The stack is left running when this script ends — stop it with
+# demo-stop.sh. Nothing here tears anything down.
 trap 'exit 130' INT
 
 (cd "$scripts/.." && go build -o "$root/bin" ./cmd/shop) || exit 1
@@ -73,13 +64,10 @@ sleep 5 # orders pile up uncharged while payment is down
 start payment -state "$state" # rebuilds its charged set from payments
 sleep 8
 
-echo "== act 2: stop the stream and let every stage drain"
+echo "== act 2: stop the stream and let every stage drain (no time limit)"
 kill "$(cat "$root/shop-checkout.pid")" >/dev/null 2>&1 || true
-for i in $(seq 1 20); do
+while true; do
 	stats=$(curl -s --max-time 1 localhost:8080/api/stats || true)
-	case "$stats" in
-		*'"orders":"'* ) ;; # not json, keep waiting
-	esac
 	if python3 -I -c "
 import json,sys
 s=json.loads('''$stats''')
@@ -104,8 +92,6 @@ print("final check:", "PASS — every order charged and shipped exactly once" if
 sys.exit(0 if ok else 1)
 PY
 
-if [ "$keep" = 1 ]; then
-	echo
-	echo "== stack left running: dashboard http://localhost:8080"
-	echo "==   stop it with: scripts/demo-stop.sh"
-fi
+echo
+echo "== stack left running: dashboard http://localhost:8080"
+echo "==   stop it with: scripts/demo-stop.sh"
