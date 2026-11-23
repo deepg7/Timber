@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# demo.sh runs the demo's scripted half:
-#   1. a steady stream of orders from the checkout role
-#   2. the payment service crashed and restarted — it rebuilds its charged
-#      set from payments, so nothing is charged twice
-#   3. analytics replays payments from #0 and prints total revenue
-# The leader crash is the presenter's beat: the dashboard's Crash the
-# leader / Restart leader buttons drive it live.
+# demo.sh builds and starts the whole demo — the cluster with its
+# controller, the shop services, and a checkout streaming orders — then
+# exits and leaves it running. Everything else is driven from the
+# dashboard: crash/restart for the leader and every service, stop stream
+# & drain, the analytics ledger, and the cluster tools.
 # The dashboard is at http://localhost:8080 throughout, the final check
 # passes only if every order was charged exactly once and shipped exactly
 # once, and the stack stays up when the script ends - nothing times out
@@ -51,47 +49,13 @@ sleep 1
 start payment -state "$state"
 start shipping -state "$state"
 start email -state "$state"
-start dashboard -addr :8080 -web "$web/dist" -state "$state" -scripts "$scripts"
+start dashboard -addr :8080 -web "$web/dist" -state "$state" -scripts "$scripts" -rate "$rate"
 sleep 1
 start checkout -rate "$rate"
 
-echo "== streaming $rate orders/s (crash the leader from the dashboard when you like)"
-sleep 12
-
-echo "== act 1: crash the payment service and restart it"
-kill "$(cat "$root/shop-payment.pid")" 2>/dev/null || true
-sleep 5 # orders pile up uncharged while payment is down
-start payment -state "$state" # rebuilds its charged set from payments
-sleep 8
-
-echo "== act 2: stop the stream and let every stage drain (no time limit)"
-kill "$(cat "$root/shop-checkout.pid")" >/dev/null 2>&1 || true
-while true; do
-	stats=$(curl -s --max-time 1 localhost:8080/api/stats || true)
-	if python3 -I -c "
-import json,sys
-s=json.loads('''$stats''')
-sys.exit(0 if s['orders']==s['uniqueCharges']==s['shipments'] else 1)" 2>/dev/null; then
-		break
-	fi
-	sleep 1
-done
-
-echo "== analytics replays payments from #0"
-"$root/bin/shop" -role analytics -brokers "$peers"
-
-echo "== final check"
-python3 -I - "$stats" <<'PY'
-import json, sys
-s = json.loads(sys.argv[1])
-ok = s["orders"] == s["uniqueCharges"] == s["shipments"]
-print(f'dashboard: {s["orders"]} orders, {s["uniqueCharges"]} unique charges, '
-      f'{s["shipments"]} shipments, revenue ${s["revenueCents"]/100:.2f}')
-print("final check:", "PASS — every order charged and shipped exactly once" if ok
-      else f'FAIL — orders {s["orders"]}, charges {s["uniqueCharges"]}, shipments {s["shipments"]}')
-sys.exit(0 if ok else 1)
-PY
-
+echo "== streaming $rate orders/s - drive the rest from the dashboard:
+==   crash/restart buttons, Stop stream & drain, Analytics, Cluster
+==   stop everything with: scripts/demo-stop.sh"
 echo
 echo "== stack left running: dashboard http://localhost:8080"
 echo "==   stop it with: scripts/demo-stop.sh"
