@@ -172,10 +172,16 @@ func (c *Controller) decide() error {
 		unheard.Reset(c.detect)
 	}
 
+	// appoint names best as the leader of epoch. The detection timeout
+	// starts once the save is done: the save syncs to disk, which can take
+	// most of the timeout, and no broker hears of the leader before then.
 	appoint := func(epoch uint64, best int) error {
 		waitRest = nil
+		if err := c.save(state{epoch, best}); err != nil {
+			return err
+		}
 		rearm()
-		return c.save(state{epoch, best})
+		return nil
 	}
 
 	for {
