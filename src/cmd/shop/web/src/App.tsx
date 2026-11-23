@@ -20,6 +20,7 @@ interface Stats {
   leader: number;
   brokers: number;
   leaderDown: boolean;
+  paymentDown: boolean;
   lastOrderAt: number;
   asOf: string;
 }
@@ -75,6 +76,7 @@ const BLANK: Stats = {
   leader: 0,
   brokers: 3,
   leaderDown: false,
+  paymentDown: false,
   lastOrderAt: 0,
   asOf: "",
 };
@@ -146,8 +148,8 @@ export default function App() {
     }
   };
 
-  const act = (a: "kill" | "restart") =>
-    fetch(`/api/leader/${a}`, { method: "POST" }).then(loadStats).catch(() => {});
+  const act = (base: "leader" | "payment", a: "kill" | "restart") =>
+    fetch(`/api/${base}/${a}`, { method: "POST" }).then(loadStats).catch(() => {});
 
   const stall = stats.orders > 0 && now - stats.lastOrderAt > 3000;
   const balanced =
@@ -223,11 +225,17 @@ export default function App() {
         <button onClick={runReplay} disabled={busy}>
           {busy ? "Replaying…" : "Replay payments"}
         </button>
-        <button className="danger" onClick={() => act("kill")} disabled={stats.leaderDown}>
+        <button className="danger" onClick={() => act("leader", "kill")} disabled={stats.leaderDown}>
           {stats.leaderDown ? "Leader is down" : "Crash the leader"}
         </button>
-        <button onClick={() => act("restart")} disabled={!stats.leaderDown}>
+        <button onClick={() => act("leader", "restart")} disabled={!stats.leaderDown}>
           Restart leader
+        </button>
+        <button className="danger" onClick={() => act("payment", "kill")} disabled={stats.paymentDown}>
+          {stats.paymentDown ? "Payment is down" : "Crash payment"}
+        </button>
+        <button onClick={() => act("payment", "restart")} disabled={!stats.paymentDown}>
+          Restart payment
         </button>
       </section>
 

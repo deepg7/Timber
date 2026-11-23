@@ -58,6 +58,7 @@ type stats struct {
 	Leader        int    `json:"leader"`
 	Brokers       int    `json:"brokers"`
 	LeaderDown    bool   `json:"leaderDown"`  // the dashboard crashed it via the button
+	PaymentDown   bool   `json:"paymentDown"` // same, for the payment service
 	LastOrderAt   int64  `json:"lastOrderAt"` // unix ms, for the stall banner
 	AsOf          string `json:"asOf"`        // last topic number seen, per topic
 }
@@ -106,7 +107,7 @@ func main() {
 	case "analytics":
 		err = runAnalytics(ctx, addrs)
 	case "dashboard":
-		err = runDashboard(ctx, addrs, *addr, *web, *leader, *scripts)
+		err = runDashboard(ctx, addrs, *addr, *web, *leader, *scripts, *state)
 	default:
 		err = fmt.Errorf("unknown role %q", *role)
 	}
@@ -448,7 +449,7 @@ func dedupe(raw []order) (unique int64, revenueCents int64) {
 // (the broker merges them by global position) and serves the React
 // dashboard, its stats and its SSE feed. The counts come from the topics
 // themselves, so they are the whole run's numbers, not one process's.
-func runDashboard(ctx context.Context, addrs []string, addr, web string, leader int, scripts string) error {
+func runDashboard(ctx context.Context, addrs []string, addr, web string, leader int, scripts, state string) error {
 	c := open("dashboard", addrs)
 	defer c.Close()
 
@@ -456,6 +457,8 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, leader 
 		leader:  leader,
 		brokers: len(addrs),
 		scripts: scripts,
+		addrs:   addrs,
+		state:   state,
 		subs:    map[chan event]struct{}{},
 		unique:  map[string]bool{},
 	}
@@ -468,6 +471,8 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, leader 
 	mux.HandleFunc("POST /api/order", d.handleOrder(addrs))
 	mux.HandleFunc("POST /api/leader/kill", d.handleLeader("kill"))
 	mux.HandleFunc("POST /api/leader/restart", d.handleLeader("restart"))
+	mux.HandleFunc("POST /api/payment/kill", d.handlePayment("kill"))
+	mux.HandleFunc("POST /api/payment/restart", d.handlePayment("restart"))
 	if web != "" {
 		mux.Handle("/", http.FileServer(http.Dir(web)))
 	}
@@ -496,13 +501,16 @@ type dash struct {
 	leader  int
 	brokers int
 	scripts string // cluster.sh's dir; crash/restart buttons are off without it
+	addrs   []string
+	state   string // the demo's positions dir, reused when relaunching payment
 
-	mu         sync.Mutex
-	st         stats
-	last       map[string]uint64 // per topic: the last topic number seen
-	unique     map[string]bool   // order IDs charged, for exactly-once
-	leaderDown bool
-	subs       map[chan event]struct{}
+	mu          sync.Mutex
+	st          stats
+	last        map[string]uint64 // per topic: the last topic number seen
+	unique      map[string]bool   // order IDs charged, for exactly-once
+	leaderDown  bool
+	paymentDown bool
+	subs        map[chan event]struct{}
 }
 
 // apply folds one committed record into the counts and pushes the event.
@@ -554,6 +562,7 @@ func (d *dash) handleStats(w http.ResponseWriter, req *http.Request) {
 	st.Leader = d.leader
 	st.Brokers = d.brokers
 	st.LeaderDown = d.leaderDown
+	st.PaymentDown = d.paymentDown
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(st)
 }
@@ -740,6 +749,62 @@ func (d *dash) handleOrder(addrs []string) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(o)
+	}
+}
+
+// handlePayment crashes or restarts the payment service: the crash
+// SIGKILLs the pid demo.sh recorded, the restart relaunches the role on
+// the same brokers and state dir and records its pid again.
+func (d *dash) handlePayment(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		root := os.Getenv("TIMBER_ROOT")
+		if root == "" {
+			root = "/tmp/timber"
+		}
+		var err error
+		if action == "kill" {
+			b, readErr := os.ReadFile(filepath.Join(root, "shop-payment.pid"))
+			if readErr != nil {
+				http.Error(w, "no payment pid file — was payment started by demo.sh?", http.StatusConflict)
+				return
+			}
+			pid, conv := strconv.Atoi(strings.TrimSpace(string(b)))
+			if conv != nil {
+				http.Error(w, "bad pid file", http.StatusInternalServerError)
+				return
+			}
+			err = syscall.Kill(pid, syscall.SIGKILL)
+		} else {
+			args := []string{"-role", "payment", "-brokers", strings.Join(d.addrs, ",")}
+			if d.state != "" {
+				args = append(args, "-state", d.state)
+			}
+			cmd := exec.Command(filepath.Join(root, "bin", "shop"), args...)
+			cmd.Env = os.Environ()
+			out, outErr := os.OpenFile(filepath.Join(root, "payment.out"),
+				os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+			if outErr == nil {
+				cmd.Stdout, cmd.Stderr = out, out
+			}
+			err = cmd.Start()
+			if outErr == nil {
+				out.Close() // Start duplicated the fd
+			}
+			if err == nil {
+				os.WriteFile(filepath.Join(root, "shop-payment.pid"),
+					[]byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+				log.Printf("shop: dashboard restarted payment as pid %d", cmd.Process.Pid)
+			}
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		d.mu.Lock()
+		d.paymentDown = action == "kill"
+		d.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	}
 }
 
