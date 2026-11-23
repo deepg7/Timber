@@ -608,9 +608,43 @@ func (d *dash) handleLedger(addrs []string) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		c := open("ledger", addrs)
 		defer c.Close()
-		ordered := readAll(req.Context(), c, "orders")
-		paid := readAll(req.Context(), c, "payments")
-		shipped := readAll(req.Context(), c, "shipments")
+		// One merged reader, one pass: three sequential replays can tear
+		// across a leader crash (orders read dead, payments read alive),
+		// which shows totals that cannot be.
+		r := c.NewReader(map[string]uint64{"orders": 0, "payments": 0, "shipments": 0})
+		defer r.Close()
+		deadline := time.Now().Add(5 * time.Second)
+		var ordered, paid, shipped []order
+		for time.Now().Before(deadline) && req.Context().Err() == nil {
+			rctx, cancel := context.WithTimeout(req.Context(), time.Second)
+			recs, err := r.Next(rctx)
+			cancel()
+			if err != nil {
+				break
+			}
+			for _, rec := range recs {
+				var o order
+				if json.Unmarshal(rec.Data, &o) != nil || o.OrderID == "" {
+					continue
+				}
+				switch rec.Topic {
+				case "orders":
+					ordered = append(ordered, o)
+				case "payments":
+					paid = append(paid, o)
+				case "shipments":
+					shipped = append(shipped, o)
+				}
+			}
+		}
+		// The pass saw nothing (or nothing before later stages) while the
+		// dashboard's own readers hold records: the leader was down. Say
+		// so instead of showing impossible or empty totals.
+		d.mu.Lock()
+		known := d.st.Orders > 0
+		d.mu.Unlock()
+		incomplete := known && (len(ordered)+len(paid)+len(shipped) == 0 ||
+			(len(ordered) == 0 && len(paid)+len(shipped) > 0))
 
 		rows := map[string]*ledgerRow{}
 		var ids []string
@@ -653,7 +687,8 @@ func (d *dash) handleLedger(addrs []string) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
-			"rows": out,
+			"rows":       out,
+			"incomplete": incomplete,
 			"totals": map[string]any{
 				"orders":        len(ordered),
 				"charges":       len(paid),

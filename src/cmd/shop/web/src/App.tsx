@@ -34,6 +34,7 @@ interface LedgerRow {
 }
 
 interface Ledger {
+  incomplete?: boolean;
   rows: LedgerRow[];
   totals: {
     orders: number;
@@ -299,6 +300,12 @@ export default function App() {
             ))}
           </div>
 
+          {ledger?.incomplete && (
+            <p className="stall" role="alert">
+              ⚠ This snapshot caught the leader down — orders were unread.
+              Refresh once the cluster is back.
+            </p>
+          )}
           <div className="controls">
             <button onClick={loadLedger} disabled={ledgerBusy}>
               {ledgerBusy ? "Replaying the log…" : "Refresh from the log"}
