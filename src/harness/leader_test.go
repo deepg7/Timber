@@ -1,10 +1,13 @@
 package harness
 
 // Leader-change tests: the controller replaces a leader that crashes or
-// freezes under the workload. Publishes must be acknowledged again within
-// the detection timeout plus 5 s of the fault, and the run must pass
-// checkRun, which also checks that the old leader ends with the same log
-// as everyone else once it is back.
+// freezes under the workload, also when new leaders crash as soon as they
+// take over, and when the controller crashes or freezes too. Publishes
+// must be acknowledged again within the detection timeout plus 5 s of the
+// fault, counted from the controller's return if it was down, and the run
+// must pass checkRun, which also checks that the old leader ends with the
+// same log as everyone else once it is back. Each test takes its seed from
+// TIMBER_SEED when set, so scripts/scenarios.sh can sweep seeds.
 
 import (
 	"fmt"
@@ -24,8 +27,10 @@ import (
 const recoveryLimit = time.Second + 5*time.Second
 
 // waitNewLeader waits until the controller names a leader other than old,
-// and that leader is serving, and returns it.
-func (h *Harness) waitNewLeader(old int, within time.Duration) int {
+// and that leader's epoch-start record is on at least need logs, and
+// returns it. need 1 means it has just taken over; a majority means it is
+// serving.
+func (h *Harness) waitNewLeader(old, need int, within time.Duration) int {
 	h.t.Helper()
 	deadline := time.Now().Add(within)
 	for l := h.leader(); l == old || l == timber.NoLeader; l = h.leader() {
@@ -34,7 +39,38 @@ func (h *Harness) waitNewLeader(old int, within time.Duration) int {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	return h.waitServing(time.Until(deadline))
+	return h.waitEpochStart(need, time.Until(deadline))
+}
+
+// waitAppointing waits until the controller has saved an epoch after
+// epoch and has not named its leader yet: it is in the middle of
+// appointing one.
+func (h *Harness) waitAppointing(epoch uint64, within time.Duration) {
+	h.t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		e, l, err := controller.Saved(filepath.Join(h.dir, "data", "c"))
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		if e > epoch && l == timber.NoLeader {
+			return
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("the controller did not start appointing a leader after epoch %d within %v (saved: epoch %d, leader %d)", epoch, within, e, l)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// stillAppointing fails the test unless the controller's saved state names
+// no leader: a test that stopped the controller in the middle of
+// appointing one checks this to know it did.
+func (h *Harness) stillAppointing() {
+	h.t.Helper()
+	if _, l, err := controller.Saved(filepath.Join(h.dir, "data", "c")); err != nil || l != timber.NoLeader {
+		h.t.Errorf("the controller had named b%d (err %v) before it stopped, so it was not stopped while appointing", l, err)
+	}
 }
 
 // testLeaderFault runs the workload, applies fault to the leader, waits
@@ -42,15 +78,16 @@ func (h *Harness) waitNewLeader(old int, within time.Duration) int {
 // a second, heals the fault, and checks the run. check, if not nil, then
 // checks the history and final logs further.
 func testLeaderFault(t *testing.T, seed int64, fault func(h *Harness, leader int) (heal func()), check func(t *testing.T, events []history.Event, logs [][]timber.Record)) {
+	seed = scenarioSeed(t, seed)
 	for _, n := range sizes() {
 		t.Run(fmt.Sprintf("%d brokers", n), func(t *testing.T) {
 			h := Start(t, n, seed+int64(n))
 			stop := h.StartWorkload()
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(jittered(h.rng, 500*time.Millisecond))
 
 			old := h.leader()
 			heal := fault(h, old)
-			nl := h.waitNewLeader(old, 10*time.Second)
+			nl := h.waitNewLeader(old, h.n/2+1, 10*time.Second)
 			t.Logf("b%d replaced b%d", nl, old)
 			time.Sleep(time.Second)
 			heal()
@@ -91,6 +128,116 @@ func TestLeaderFreeze(t *testing.T) {
 	testLeaderFault(t, 900, func(h *Harness, leader int) func() {
 		h.Freeze(leader)
 		return func() { h.Thaw(leader) }
+	}, nil)
+}
+
+// TestNewLeaderCrashes kills the leader, then kills each new leader as
+// soon as it has taken over, three times in a row. While a new leader is
+// being chosen, every link between brokers is blocked, so its epoch-start
+// record and any publish it takes stay on its own log. Each kill restarts
+// the broker killed before it, so a majority stays up, and those brokers
+// come back with logs that end in different epochs. The last leader must
+// repair them all, losing no acknowledged record. Recovery time is checked
+// from the last kill only: each earlier one is followed by another fault
+// before anything can be acknowledged.
+func TestNewLeaderCrashes(t *testing.T) {
+	seed := scenarioSeed(t, 1100)
+	for _, n := range sizes() {
+		t.Run(fmt.Sprintf("%d brokers", n), func(t *testing.T) {
+			h := Start(t, n, seed+int64(n))
+			stop := h.StartWorkload()
+			time.Sleep(jittered(h.rng, 500*time.Millisecond))
+
+			killed := h.leader()
+			h.Kill(killed)
+			for range 3 {
+				for i := range h.n {
+					for j := range h.n {
+						if i != j {
+							h.SetLink(i, j, faultnet.RuleJSON{Block: true})
+						}
+					}
+				}
+				waitForRules()
+				l := h.waitNewLeader(killed, 1, 10*time.Second)
+				t.Logf("b%d took over; killing it", l)
+				h.Kill(l)
+				h.Heal()
+				h.Restart(killed)
+				killed = l
+			}
+			nl := h.waitNewLeader(killed, h.n/2+1, 10*time.Second)
+			t.Logf("b%d is serving", nl)
+			time.Sleep(time.Second)
+			h.Restart(killed)
+			time.Sleep(time.Second)
+
+			events := stop()
+			last := 0
+			for i, e := range events {
+				if e.Op == history.Fault && e.Kind == "kill" && e.Leader {
+					last = i
+				}
+			}
+			for _, v := range checker.CheckProgress(events[last:], checker.Limits{Recovery: recoveryLimit}) {
+				t.Errorf("%s violated: %s", v.Property, v.Detail)
+			}
+			checkRun(t, events, h.FinalLogs(10*time.Second))
+		})
+	}
+}
+
+// TestControllerAndLeaderCrash kills the controller and the leader
+// together. No leader can be named while the controller is down; once it
+// restarts, it resumes naming the leader it saved, finds it gone, and
+// replaces it.
+func TestControllerAndLeaderCrash(t *testing.T) {
+	testLeaderFault(t, 1200, func(h *Harness, leader int) func() {
+		h.Kill(Controller)
+		h.Kill(leader)
+		time.Sleep(jittered(h.rng, 500*time.Millisecond))
+		h.Restart(Controller)
+		return func() { h.Restart(leader) }
+	}, nil)
+}
+
+// TestControllerCrashWhileAppointing kills the leader, then kills the
+// controller after it has saved a new epoch but before it has named that
+// epoch's leader. The restarted controller must start yet another epoch,
+// since brokers may have heard the saved one, and appoint a leader for it.
+func TestControllerCrashWhileAppointing(t *testing.T) {
+	testLeaderFault(t, 1300, func(h *Harness, leader int) func() {
+		epoch, _, err := controller.Saved(filepath.Join(h.dir, "data", "c"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Kill(leader)
+		h.waitAppointing(epoch, 5*time.Second)
+		h.Kill(Controller)
+		time.Sleep(jittered(h.rng, 500*time.Millisecond))
+		h.stillAppointing()
+		h.Restart(Controller)
+		return func() { h.Restart(leader) }
+	}, nil)
+}
+
+// TestControllerFreezeWhileAppointing kills the leader, then freezes the
+// controller after it has saved a new epoch but before it has named that
+// epoch's leader, for longer than the detection timeout. Once thawed, it
+// must finish appointing one.
+func TestControllerFreezeWhileAppointing(t *testing.T) {
+	testLeaderFault(t, 1400, func(h *Harness, leader int) func() {
+		epoch, _, err := controller.Saved(filepath.Join(h.dir, "data", "c"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Kill(leader)
+		h.waitAppointing(epoch, 5*time.Second)
+		h.Freeze(Controller)
+		time.Sleep(jittered(h.rng, 1500*time.Millisecond))
+		h.stillAppointing()
+		h.Thaw(Controller)
+		return func() { h.Restart(leader) }
 	}, nil)
 }
 
