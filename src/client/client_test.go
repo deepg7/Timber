@@ -121,8 +121,15 @@ func TestPublishFollowsRedirect(t *testing.T) {
 		redirects.Add(1)
 		return &timber.NotLeader{LeaderAddr: leaderAddr}
 	})
+	// The next broker in the list. A client that follows the redirect
+	// never asks it.
+	var skipped atomic.Int32
+	next := fakeBroker(t, func(timber.Message) timber.Message {
+		skipped.Add(1)
+		return &timber.NotLeader{LeaderAddr: leaderAddr}
+	})
 
-	c := newClient(t, []string{follower, leaderAddr}, Options{})
+	c := newClient(t, []string{follower, next, leaderAddr}, Options{})
 	for want := range uint64(2) {
 		ack, err := c.Publish(context.Background(), "orders", []byte("x"))
 		if err != nil {
@@ -136,6 +143,9 @@ func TestPublishFollowsRedirect(t *testing.T) {
 	// Once redirected, the client stays with the leader.
 	if n := redirects.Load(); n != 1 {
 		t.Errorf("follower got %d requests, want 1", n)
+	}
+	if n := skipped.Load(); n != 0 {
+		t.Errorf("the next broker in the list got %d requests, want 0: the client did not follow the redirect", n)
 	}
 	got := log.get()
 	if len(got) != 2 {
