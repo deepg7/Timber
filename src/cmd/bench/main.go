@@ -172,7 +172,7 @@ func run(ctx context.Context, brokers []string, publishers, size int, rate float
 	row := fmt.Sprintf("%d,%d,%d,%g,%g,%d,%d,%.1f,%.3f,%.2f,%.2f,%s",
 		len(brokers), publishers, size, rate, secs, n, errs,
 		float64(n)/secs, float64(n*size)/secs/1e6,
-		ms(latencies[n/2]), ms(latencies[n*99/100]), series)
+		ms(latencies[n/2]), ms(latencies[(n*99+99)/100-1]), series)
 	if !delivery {
 		return row + ",,", partial, nil
 	}
@@ -181,7 +181,7 @@ func run(ctx context.Context, brokers []string, publishers, size int, rate float
 	}
 	slices.Sort(deliveries)
 	m := len(deliveries)
-	return fmt.Sprintf("%s,%.2f,%.2f", row, ms(deliveries[m/2]), ms(deliveries[m*99/100])), partial, nil
+	return fmt.Sprintf("%s,%.2f,%.2f", row, ms(deliveries[m/2]), ms(deliveries[(m*99+99)/100-1])), partial, nil
 }
 
 // seqOf reads the bench-<seq>- prefix of a record's data.

@@ -88,7 +88,7 @@ func TestFailoverWindow(t *testing.T) {
 			slices.Sort(windows)
 			n := len(windows)
 			t.Logf("%d,%d,%d,%d,%d,%d,%d,%d,%d", ms(d), n,
-				ms(windows[0]), ms(windows[n/2]), ms(windows[n*99/100]), ms(windows[n-1]),
+				ms(windows[0]), ms(windows[n/2]), ms(windows[(n*99+99)/100-1]), ms(windows[n-1]),
 				median(detections), median(appointments), median(commits))
 			if limit := d + 5*time.Second; windows[n-1] > limit {
 				t.Errorf("longest window %v, over the recovery limit of %v", windows[n-1], limit)
