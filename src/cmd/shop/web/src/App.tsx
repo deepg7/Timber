@@ -18,6 +18,7 @@ interface Stats {
   uniqueCharges: number;
   revenueCents: number;
   leader: number;
+  epoch: number;
   brokers: number;
   leaderDown: boolean;
   paymentDown: boolean;
@@ -73,7 +74,8 @@ const BLANK: Stats = {
   shipments: 0,
   uniqueCharges: 0,
   revenueCents: 0,
-  leader: 0,
+  leader: -1,
+  epoch: 0,
   brokers: 3,
   leaderDown: false,
   paymentDown: false,
@@ -163,7 +165,10 @@ export default function App() {
         <div>
           <h1>Timber Shop</h1>
           <p className="cluster">
-            {stats.brokers} brokers · leader b{stats.leader}
+            {stats.brokers} brokers ·{" "}
+            {stats.leader < 0
+              ? "waiting for a leader"
+              : `leader b${stats.leader} · epoch ${stats.epoch}`}
           </p>
         </div>
         <span className={live ? "live" : "live down"}>
@@ -226,10 +231,10 @@ export default function App() {
           {busy ? "Replaying…" : "Replay payments"}
         </button>
         <button className="danger" onClick={() => act("leader", "kill")} disabled={stats.leaderDown}>
-          {stats.leaderDown ? "Leader is down" : "Crash the leader"}
+          {stats.leaderDown ? "Leader is down" : "Crash the leader (failover!)"}
         </button>
         <button onClick={() => act("leader", "restart")} disabled={!stats.leaderDown}>
-          Restart leader
+          Restart broker
         </button>
         <button className="danger" onClick={() => act("payment", "kill")} disabled={stats.paymentDown}>
           {stats.paymentDown ? "Payment is down" : "Crash payment"}
