@@ -115,6 +115,9 @@ func (c *Client) Publish(ctx context.Context, topic string, data []byte) (timber
 	if topic == "" {
 		return timber.PublishAck{}, errors.New("client: empty topic")
 	}
+	if topic == timber.EpochTopic {
+		return timber.PublishAck{}, fmt.Errorf("client: topic %q is reserved for the brokers", topic)
+	}
 	if len(data) > timber.MaxRecordSize {
 		return timber.PublishAck{}, fmt.Errorf("client: record of %d bytes is over the %d-byte limit", len(data), timber.MaxRecordSize)
 	}

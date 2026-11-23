@@ -2,21 +2,32 @@
 // storage.Log and serves publishers and readers over TCP, one framed
 // timber.Message per request.
 //
-// The leader is fixed by a flag until the controller's heartbeats take
-// over the role. Every broker tracks the epoch its heartbeats name,
-// saving a newer one to disk before acting on it, and refuses replicated
-// messages from any other epoch. The leader replicates to every follower
-// with one connection each (replicate.go): it sends Appends and Commits,
-// and the commit index is the highest count that a majority of brokers
-// have stored. A publish is acknowledged only once the commit index
-// covers it, so with a majority down, writes stop until they return,
-// since no broker replaces a failed leader. Followers reply NotLeader to
-// client requests, check each replicated batch against their log before
-// storing any of it, and repair a diverged tail by truncating it.
+// A broker takes its role from the controller's heartbeats. Every broker
+// tracks the epoch they name, saving a newer one to disk before acting on
+// it, and refuses replicated messages from any other epoch. The broker a
+// heartbeat names leads that epoch; the others follow.
+//
+// Taking over, the leader appends an epoch-start record in the reserved
+// topic timber.EpochTopic, forgets how far each follower had got, and
+// replicates to every follower with one connection each (replicate.go).
+// The commit index is the highest count that a majority of brokers have
+// checked against the leader's log, but it only moves to a point whose
+// last record is from the leader's epoch, so nothing commits until the
+// epoch-start record is on a majority. Until then client publishes are
+// stored but not acknowledged, and reads wait. A publish is acknowledged
+// only once the commit index covers it.
+//
+// A leader steps down when a heartbeat names another leader or a newer
+// epoch, or when a follower refuses it with a newer epoch. Its waiting
+// publishes then fail with NotLeader, never acknowledged, and so do reads.
+// Followers reply NotLeader to client requests, naming the leader from the
+// latest heartbeat; they check each replicated batch against their log
+// before storing any of it, and repair a diverged tail by truncating it.
 package broker
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"sort"
 	"sync"
@@ -43,17 +54,19 @@ const (
 // safe for concurrent use.
 type Broker struct {
 	id          int
-	leader      int
 	peers       []string
 	pollTimeout time.Duration
 	log         *storage.Log
 
 	mu       sync.Mutex
-	epoch    uint64        // the adopted epoch; a newer one is saved to disk first
-	hbLeader int           // the leader the heartbeats name, or NoLeader
-	stored   []uint64      // stored[i]: how many records broker i holds
+	epoch    uint64      // the adopted epoch; a newer one is saved to disk first
+	hbLeader int         // the leader the heartbeats name, or NoLeader
+	lead     *leadership // nil while this broker follows
+	// stored[i] is how far broker i's log has been checked against ours
+	// during this leadership; this broker's own entry is its log length.
+	stored   []uint64
 	commit   uint64        // number of committed records; only grows
-	commitCh chan struct{} // closed and replaced whenever commit moves
+	commitCh chan struct{} // closed and replaced when commit moves or a leadership ends
 
 	// appendedCh is closed and replaced whenever the log grows, so the
 	// replicators push new records without waiting for their 100 ms tick.
@@ -67,30 +80,36 @@ type Broker struct {
 	faults *faultnet.Net
 }
 
+// leadership is one stretch of this broker leading an epoch, from taking
+// over to stepping down. Leading the same epoch again after stepping down
+// is a new leadership.
+type leadership struct {
+	epoch uint64
+	start uint64        // where its epoch-start record is in the log
+	done  chan struct{} // closed when it ends
+}
+
 // New opens the broker's log in data and prepares it to serve clients.
-// peers[leader] is the fixed leader; this broker is peers[id].
+// This broker is peers[id]. It follows until a heartbeat names it leader.
 // A non-empty faults names a fault-rules file (reloaded as it changes,
 // seeded with seed); an empty one means no faults.
-func New(id, leader int, peers []string, data string, pollTimeout time.Duration, faultsFile string, seed int64) (*Broker, error) {
-	log, err := storage.Open(data)
+func New(id int, peers []string, data string, pollTimeout time.Duration, faultsFile string, seed int64) (*Broker, error) {
+	l, err := storage.Open(data)
 	if err != nil {
 		return nil, err
 	}
-	epoch := log.Epoch() // the epoch a heartbeat saved, kept across restarts
+	epoch := l.Epoch() // the epoch a heartbeat saved, kept across restarts
 	if epoch == 0 {
 		epoch = 1 // a fresh broker starts in the first epoch
 	}
-	stored := make([]uint64, len(peers))
-	stored[id] = log.Len() // records recovered from disk count as stored
 	b := &Broker{
 		id:          id,
-		leader:      leader,
 		peers:       peers,
 		pollTimeout: pollTimeout,
-		log:         log,
+		log:         l,
 		epoch:       epoch,
 		hbLeader:    timber.NoLeader,
-		stored:      stored,
+		stored:      make([]uint64, len(peers)),
 		commitCh:    make(chan struct{}),
 		appendedCh:  make(chan struct{}),
 		quit:        make(chan struct{}),
@@ -98,14 +117,69 @@ func New(id, leader int, peers []string, data string, pollTimeout time.Duration,
 	if faultsFile != "" {
 		b.faults = faultnet.New(fmt.Sprintf("b%d", id), faultsFile, seed)
 	}
-	if id == leader {
-		for i := range peers {
-			if i != leader {
-				go b.replicate(i) // keeps follower i current
-			}
+	return b, nil
+}
+
+// takeOver makes this broker the leader of its epoch: it appends the
+// epoch-start record, forgets how far each follower had got, since a
+// follower's log may differ from ours past the records we checked, and
+// starts a replicator per follower. Called with mu held.
+func (b *Broker) takeOver() error {
+	start := b.log.Len()
+	rec := timber.Record{
+		GlobalPos:   start,
+		Epoch:       b.epoch,
+		Topic:       timber.EpochTopic,
+		TopicNum:    b.log.TopicLen(timber.EpochTopic),
+		PublisherID: fmt.Sprintf("b%d", b.id),
+		Seq:         b.epoch,
+	}
+	if err := b.log.Append([]timber.Record{rec}); err != nil {
+		return err
+	}
+	ld := &leadership{epoch: b.epoch, start: start, done: make(chan struct{})}
+	b.lead = ld
+	for i := range b.stored {
+		b.stored[i] = 0
+	}
+	b.stored[b.id] = b.log.Len()
+	for i := range b.peers {
+		if i != b.id {
+			go b.replicate(i, ld)
 		}
 	}
-	return b, nil
+	b.setCommit() // a broker alone is its own majority
+	log.Printf("broker %d: leading epoch %d from position %d", b.id, ld.epoch, start)
+	return nil
+}
+
+// stepDown ends this broker's leadership, if it has one. Its replicators
+// stop, and its waiting publishes and reads wake up, see the leadership
+// is gone and answer NotLeader. Called with mu held.
+func (b *Broker) stepDown() {
+	if b.lead == nil {
+		return
+	}
+	log.Printf("broker %d: no longer leading epoch %d", b.id, b.lead.epoch)
+	close(b.lead.done)
+	b.lead = nil
+	b.wakeCommit()
+}
+
+// wakeCommit wakes everything waiting on commitCh. Called with mu held.
+func (b *Broker) wakeCommit() {
+	close(b.commitCh)
+	b.commitCh = make(chan struct{})
+}
+
+// notLeader is the reply to a client request this broker cannot serve.
+// It names the leader from the latest heartbeat, unless that is unknown
+// or this broker itself. Called with mu held.
+func (b *Broker) notLeader() *timber.NotLeader {
+	if b.hbLeader == timber.NoLeader || b.hbLeader == b.id {
+		return &timber.NotLeader{}
+	}
+	return &timber.NotLeader{LeaderAddr: b.peers[b.hbLeader]}
 }
 
 // Close stops the replicators and closes the log. It does not stop Serve;
@@ -187,12 +261,6 @@ func (b *Broker) reply(conn net.Conn, h timber.Header, msg timber.Message) error
 
 // handle routes one request to its handler.
 func (b *Broker) handle(msg timber.Message) (timber.Message, error) {
-	if b.id != b.leader {
-		switch msg.(type) {
-		case *timber.Publish, *timber.Read:
-			return &timber.NotLeader{LeaderAddr: b.peers[b.leader]}, nil
-		}
-	}
 	switch m := msg.(type) {
 	case *timber.Publish:
 		return b.publish(m)
@@ -210,22 +278,28 @@ func (b *Broker) handle(msg timber.Message) (timber.Message, error) {
 	}
 }
 
-// publish stores one record and acknowledges it once committed. A publish
-// with an empty topic, or with more than timber.MaxRecordSize bytes of
+// publish stores one record and acknowledges it once committed, if this
+// broker still leads in the same leadership then. A publish with an empty
+// topic, the reserved topic, or more than timber.MaxRecordSize bytes of
 // data, is refused by closing the connection; the client library rejects
-// both before sending.
+// all three before sending.
 func (b *Broker) publish(m *timber.Publish) (timber.Message, error) {
-	if m.Topic == "" {
-		return nil, fmt.Errorf("broker: empty topic")
+	if m.Topic == "" || m.Topic == timber.EpochTopic {
+		return nil, fmt.Errorf("broker: cannot publish to topic %q", m.Topic)
 	}
 	if len(m.Data) > timber.MaxRecordSize {
 		return nil, fmt.Errorf("broker: record of %d bytes exceeds the %d-byte limit", len(m.Data), timber.MaxRecordSize)
 	}
 
 	b.mu.Lock()
+	ld := b.lead
+	if ld == nil {
+		defer b.mu.Unlock()
+		return b.notLeader(), nil
+	}
 	rec := timber.Record{
 		GlobalPos:   b.log.Len(),
-		Epoch:       b.epoch,
+		Epoch:       ld.epoch,
 		Topic:       m.Topic,
 		TopicNum:    b.log.TopicLen(m.Topic),
 		Data:        m.Data,
@@ -244,36 +318,58 @@ func (b *Broker) publish(m *timber.Publish) (timber.Message, error) {
 	b.appendedCh = make(chan struct{})
 
 	// A publish is acknowledged only once committed: the follower
-	// replicators ack stored counts into setCommit, which wakes this wait.
+	// replicators ack checked counts into setCommit, which wakes this
+	// wait. If the leadership ends first, a later leader may replace the
+	// record, so it is never acknowledged.
 	pos := rec.GlobalPos
-	for b.commit <= pos {
+	for b.lead == ld && b.commit <= pos {
 		ch := b.commitCh
 		b.mu.Unlock()
 		<-ch
 		b.mu.Lock()
 	}
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	if b.lead != ld {
+		return b.notLeader(), nil
+	}
 	return &timber.PublishAck{Topic: rec.Topic, TopicNum: rec.TopicNum, GlobalPos: rec.GlobalPos}, nil
 }
 
-// setCommit recomputes the commit index from the stored counts and wakes
-// the waiters if it moved. The count a majority hold is the middle of the
-// sorted counts. Called with mu held.
+// setCommit moves the commit index to the count a majority of brokers
+// have checked, and wakes the waiters if it moved. That count is the one
+// at (n-1)/2 in the ascending sorted counts. It moves only to a point
+// whose last record is from this leadership's epoch: an older record on a
+// majority can still be replaced, if a broker that lacks it is chosen
+// later, but once a record of this epoch is on a majority, every later
+// leader holds it and everything before it. Called with mu held.
 func (b *Broker) setCommit() {
+	if b.lead == nil {
+		return
+	}
 	counts := append([]uint64(nil), b.stored...)
 	sort.Slice(counts, func(i, j int) bool { return counts[i] < counts[j] })
-	if c := counts[len(counts)/2]; c > b.commit {
-		b.commit = c
-		close(b.commitCh)
-		b.commitCh = make(chan struct{})
+	c := counts[(len(counts)-1)/2]
+	if c <= b.commit {
+		return
 	}
+	if rec, err := b.log.Get(c - 1); err != nil || rec.Epoch != b.lead.epoch {
+		return
+	}
+	b.commit = c
+	b.wakeCommit()
 }
 
 // read answers with committed records from each requested topic, merged
 // by global position and capped at MaxRecords and maxBatchBytes. A read
 // with nothing to return waits for the commit index to move, up to the poll
-// timeout, and then replies with an empty batch.
+// timeout, and then replies with an empty batch. A new leader returns
+// nothing until its epoch-start record commits, and a broker that is not
+// leading, or stops leading during the wait, answers NotLeader. A read
+// naming the reserved topic is refused by closing the connection.
 func (b *Broker) read(m *timber.Read) (timber.Message, error) {
+	if _, ok := m.Positions[timber.EpochTopic]; ok {
+		return nil, fmt.Errorf("broker: cannot read topic %q", timber.EpochTopic)
+	}
 	max := m.MaxRecords
 	if max <= 0 {
 		max = defaultMaxRecords
@@ -282,7 +378,14 @@ func (b *Broker) read(m *timber.Read) (timber.Message, error) {
 	deadline := time.Now().Add(b.pollTimeout)
 	for {
 		b.mu.Lock()
-		recs := b.committed(m.Positions, max)
+		if b.lead == nil {
+			defer b.mu.Unlock()
+			return b.notLeader(), nil
+		}
+		var recs []timber.Record
+		if b.commit > b.lead.start {
+			recs = b.committed(m.Positions, max)
+		}
 		ch := b.commitCh
 		b.mu.Unlock()
 		if len(recs) > 0 || time.Now().After(deadline) {

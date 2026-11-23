@@ -4,8 +4,9 @@
 //
 // Start builds the broker and controller binaries once, gives every
 // process a data dir and a shared fault-rules file inside a run dir,
-// starts each broker, waits until each accepts connections, and then
-// starts the controller. Kill, Restart, Freeze, Thaw, TearTail, SetLink
+// starts each broker, waits until each accepts connections, starts the
+// controller, and waits until the leader it names is serving. Kill,
+// Restart, Freeze, Thaw, TearTail, SetLink
 // and Heal inject the faults; the first four also take the controller.
 // FinalLogs heals everything, waits for the logs to agree, stops the
 // cluster and returns the logs. While a workload runs, every fault and
@@ -28,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +38,7 @@ import (
 	"time"
 
 	"p3/client"
+	"p3/controller"
 	"p3/faultnet"
 	"p3/history"
 	"p3/storage"
@@ -75,6 +78,10 @@ type Harness struct {
 	// too. nil when no workload is running.
 	rec *history.Recorder
 
+	// requestTimeout is how long a client created after it is set waits for
+	// a publish to commit before sending it again; 0 means 2 s.
+	requestTimeout time.Duration
+
 	// Workload client controls, set by startLoad and cleared on stop.
 	// cancel abandons one client like a crashed process; start relaunches
 	// it with a fresh client and publisher ID; gate, when not nil, pauses
@@ -88,13 +95,14 @@ type Harness struct {
 	readerStart  []func()
 }
 
-// Start builds the binaries, starts n brokers as processes, and then
-// starts the controller. Broker 0 is the fixed leader, set by the -leader
-// flag; the brokers do not answer the controller's heartbeats, so the
-// controller never names a leader. Broker i listens on port base+i, where
-// base comes from TIMBER_PORT_BASE (7000 if unset), so runs that overlap
-// in time can each be given their own ports. It fails the test if any
-// broker does not accept connections within a few seconds.
+// Start builds the binaries, starts n brokers as processes, starts the
+// controller, and waits until the leader it names is serving. On a new
+// cluster every log is empty, and ties go to the lowest ID, so the leader
+// is broker 0; tests count on that, and Start fails the test if it is not.
+// Broker i listens on port base+i, where base comes from TIMBER_PORT_BASE
+// (7000 if unset), so runs that overlap in time can each be given their
+// own ports. It fails the test if any broker does not accept connections
+// within a few seconds, or no leader is serving within 10 s.
 func Start(t *testing.T, n int, seed int64) *Harness {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "timber-run-")
@@ -163,7 +171,59 @@ func Start(t *testing.T, n int, seed int64) *Harness {
 		h.waitDial(i, addr, 5*time.Second)
 	}
 	h.start(Controller, rulesPath)
+	if l := h.waitServing(10 * time.Second); l != 0 {
+		t.Fatalf("the controller named b%d to lead a new cluster, want b0", l)
+	}
 	return h
+}
+
+// waitServing waits until the controller has named a leader and that
+// leader's epoch-start record is on a majority of logs, which is when it
+// starts acknowledging publishes and serving reads, and returns the
+// leader.
+func (h *Harness) waitServing(within time.Duration) int {
+	h.t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		epoch, leader, err := controller.Saved(filepath.Join(h.dir, "data", "c"))
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		if leader != timber.NoLeader {
+			holders := 0
+			for i := range h.n {
+				recs, err := storage.ReadAll(filepath.Join(h.dir, "data", fmt.Sprintf("b%d", i)))
+				if err == nil && slices.ContainsFunc(recs, func(r timber.Record) bool {
+					return r.Topic == timber.EpochTopic && r.Epoch == epoch && r.PublisherID == h.name(leader)
+				}) {
+					holders++
+				}
+			}
+			if holders > h.n/2 {
+				return leader
+			}
+		}
+		if time.Now().After(deadline) {
+			h.t.Fatalf("no leader was serving within %v (controller state: epoch %d, leader %d)", within, epoch, leader)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// leader returns the broker the controller names as leader now, or
+// timber.NoLeader if it names none.
+func (h *Harness) leader() int {
+	_, leader, err := controller.Saved(filepath.Join(h.dir, "data", "c"))
+	if err != nil {
+		return timber.NoLeader
+	}
+	return leader
+}
+
+// isLeader reports whether process i is the broker the controller names
+// as leader now.
+func (h *Harness) isLeader(i int) bool {
+	return i != Controller && i == h.leader()
 }
 
 // start runs broker i, or the controller, as a process, logging its output
@@ -187,7 +247,6 @@ func (h *Harness) start(i int, rulesPath string) {
 	if i != Controller {
 		bin, args = "broker", []string{
 			"-id", fmt.Sprint(i),
-			"-leader", "0",
 			"-poll-timeout", pollTimeout.String(),
 		}
 	}
@@ -244,14 +303,18 @@ func (h *Harness) waitDial(i int, addr string, within time.Duration) {
 }
 
 // newClient returns a client for the cluster, closed when the test ends.
-// Each attempt waits up to 2 s for its publish to commit before the client
-// sends it again: a publish sent again can be stored twice, and some tests
-// count records exactly. onResend, if not nil, becomes the client's
-// OnResend.
+// Each attempt waits up to 2 s (or h.requestTimeout) for its publish to
+// commit before the client sends it again: a publish sent again can be
+// stored twice, and some tests count records exactly. onResend, if not
+// nil, becomes the client's OnResend.
 func (h *Harness) newClient(onResend func(seq uint64)) *client.Client {
 	h.t.Helper()
+	timeout := h.requestTimeout
+	if timeout == 0 {
+		timeout = 2 * time.Second
+	}
 	c, err := client.New(h.peers, client.Options{
-		RequestTimeout: 2 * time.Second,
+		RequestTimeout: timeout,
 		PollTimeout:    pollTimeout,
 		Deadline:       5 * time.Second,
 		OnResend:       onResend,
@@ -270,9 +333,9 @@ func (h *Harness) Kill(i int) {
 	if h.cmds[i] == nil {
 		return
 	}
-	h.fault("kill", h.name(i), false, i == 0) // broker 0 is the fixed leader
-	h.cmds[i].Process.Kill()                  // SIGKILL
-	h.cmds[i].Wait()                          // reap it
+	h.fault("kill", h.name(i), false, h.isLeader(i))
+	h.cmds[i].Process.Kill() // SIGKILL
+	h.cmds[i].Wait()         // reap it
 	h.cmds[i] = nil
 	h.stopped[i] = true
 }
@@ -293,7 +356,7 @@ func (h *Harness) Restart(i int) {
 // until Thaw.
 func (h *Harness) Freeze(i int) {
 	h.t.Helper()
-	h.fault("freeze", h.name(i), false, i == 0) // broker 0 is the fixed leader
+	h.fault("freeze", h.name(i), false, h.isLeader(i))
 	if err := h.cmds[i].Process.Signal(syscall.SIGSTOP); err != nil {
 		h.t.Fatalf("freeze %s: %v", h.name(i), err)
 	}

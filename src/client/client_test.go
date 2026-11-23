@@ -200,6 +200,9 @@ func TestPublishRejectsBadInput(t *testing.T) {
 	if _, err := c.Publish(context.Background(), "", []byte("x")); err == nil {
 		t.Error("empty topic: expected error")
 	}
+	if _, err := c.Publish(context.Background(), timber.EpochTopic, []byte("x")); err == nil {
+		t.Error("reserved topic: expected error")
+	}
 	if _, err := c.Publish(context.Background(), "orders", make([]byte, timber.MaxRecordSize+1)); err == nil {
 		t.Error("oversize record: expected error")
 	}
