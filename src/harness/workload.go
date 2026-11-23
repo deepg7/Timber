@@ -123,7 +123,7 @@ func (h *Harness) startPublisher(wg *sync.WaitGroup, parent context.Context, i i
 	// A record sent again may be stored twice, and the checker allows
 	// that only where the history shows a resend.
 	var c *client.Client
-	c = h.newClient(func(seq uint64) {
+	c = h.newClient(proc, func(seq uint64) {
 		h.record(rec, history.Event{Proc: proc, Op: history.Publish, Phase: history.Resend, PublisherID: c.ID(), Seq: seq})
 	})
 	rng := rand.New(rand.NewSource(h.seed + int64(i)))
@@ -137,7 +137,7 @@ func (h *Harness) startPublisher(wg *sync.WaitGroup, parent context.Context, i i
 func (h *Harness) startReader(wg *sync.WaitGroup, parent context.Context, i int, l load, rec *history.Recorder) {
 	proc := fmt.Sprintf("reader-%d", i)
 	ctx, cancel := context.WithCancel(parent)
-	c := h.newClient(nil)
+	c := h.newClient(proc, nil)
 	var rng *rand.Rand
 	if l.restarts {
 		rng = rand.New(rand.NewSource(h.seed + int64(l.publishers+i)))

@@ -40,7 +40,7 @@ func publish(t *testing.T, c *client.Client, topic, data string) timber.PublishA
 // converge to identical copies. This is the -short smoke test.
 func TestKillRestart(t *testing.T) {
 	h := Start(t, 3, 1)
-	c := h.newClient(nil)
+	c := h.newClient("", nil)
 
 	publish(t, c, "orders", "before")
 	h.Kill(1)
@@ -117,7 +117,7 @@ func TestFreezeThaw(t *testing.T) {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
 	h := Start(t, 3, 2)
-	c := h.newClient(nil)
+	c := h.newClient("", nil)
 
 	h.Freeze(0)
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -145,7 +145,7 @@ func TestTearTail(t *testing.T) {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
 	h := Start(t, 3, 3)
-	c := h.newClient(nil)
+	c := h.newClient("", nil)
 	for k := range 5 {
 		publish(t, c, "orders", fmt.Sprintf("rec-%d", k))
 	}
@@ -174,7 +174,7 @@ func TestBlockedLinkCatchUp(t *testing.T) {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
 	h := Start(t, 3, 4)
-	c := h.newClient(nil)
+	c := h.newClient("", nil)
 	publish(t, c, "orders", "first")
 
 	h.SetLink(0, 1, faultnet.RuleJSON{Block: true})
@@ -221,7 +221,7 @@ func TestBlockedAckLink(t *testing.T) {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
 	h := Start(t, 3, 7)
-	c := h.newClient(nil)
+	c := h.newClient("", nil)
 	publish(t, c, "orders", "first")
 
 	h.Kill(2)
