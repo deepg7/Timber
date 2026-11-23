@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# demo.sh runs the whole demo the proposal describes:
+# demo.sh runs the demo's scripted half:
 #   1. a steady stream of orders from the checkout role
-#   2. the leader crashed mid-stream and restarted
-#   3. the payment service crashed and restarted — it rebuilds its charged
+#   2. the payment service crashed and restarted — it rebuilds its charged
 #      set from payments, so nothing is charged twice
-#   4. analytics replays payments from #0 and prints total revenue
+#   3. analytics replays payments from #0 and prints total revenue
+# The leader crash is the presenter's beat: the dashboard's Crash the
+# leader / Restart leader buttons drive it live.
 # The dashboard is at http://localhost:8080 throughout, and the script's
 # final check passes only if every order was charged exactly once and
 # shipped exactly once.
@@ -63,22 +64,16 @@ start dashboard -addr :8080 -web "$web/dist" -state "$state" -scripts "$scripts"
 sleep 1
 start checkout -rate "$rate"
 
-echo "== streaming $rate orders/s"
+echo "== streaming $rate orders/s (crash the leader from the dashboard when you like)"
 sleep 12
 
-echo "== act 1: crash the leader mid-stream"
-"$scripts/cluster.sh" kill 0
-sleep 4
-"$scripts/cluster.sh" restart 0
-sleep 6
-
-echo "== act 2: crash the payment service and restart it"
+echo "== act 1: crash the payment service and restart it"
 kill "$(cat "$root/shop-payment.pid")" 2>/dev/null || true
 sleep 5 # orders pile up uncharged while payment is down
 start payment -state "$state" # rebuilds its charged set from payments
 sleep 8
 
-echo "== act 3: stop the stream and let every stage drain"
+echo "== act 2: stop the stream and let every stage drain"
 kill "$(cat "$root/shop-checkout.pid")" >/dev/null 2>&1 || true
 for i in $(seq 1 20); do
 	stats=$(curl -s --max-time 1 localhost:8080/api/stats || true)
