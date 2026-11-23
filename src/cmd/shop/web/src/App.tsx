@@ -22,6 +22,7 @@ interface Stats {
   brokers: number;
   leaderDown: boolean;
   paymentDown: boolean;
+  checkoutDown: boolean;
   lastOrderAt: number;
   asOf: string;
 }
@@ -79,6 +80,7 @@ const BLANK: Stats = {
   brokers: 3,
   leaderDown: false,
   paymentDown: false,
+  checkoutDown: false,
   lastOrderAt: 0,
   asOf: "",
 };
@@ -290,7 +292,7 @@ export default function App() {
     }
   };
 
-  const act = (base: "leader" | "payment", a: "kill" | "restart") =>
+  const act = (base: "leader" | "payment" | "checkout", a: "kill" | "restart") =>
     fetch(`/api/${base}/${a}`, { method: "POST" }).then(loadStats).catch(() => {});
 
   const stall = stats.orders > 0 && now - stats.lastOrderAt > 3000;
@@ -384,6 +386,12 @@ export default function App() {
         </button>
         <button onClick={() => act("payment", "restart")} disabled={!stats.paymentDown}>
           Restart payment
+        </button>
+        <button onClick={() => act("checkout", "kill")} disabled={stats.checkoutDown}>
+          {stats.checkoutDown ? "Stream stopped — draining" : "Stop stream & drain"}
+        </button>
+        <button onClick={() => act("checkout", "restart")} disabled={!stats.checkoutDown}>
+          Start stream
         </button>
       </section>
 
