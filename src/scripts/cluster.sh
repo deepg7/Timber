@@ -20,6 +20,9 @@ set -euo pipefail
 shopt -s nullglob
 
 root=${TIMBER_ROOT:-/tmp/timber}
+# Process output (.out files) lands here instead of $root when set.
+log=${TIMBER_LOG_DIR:-$root}
+mkdir -p "$log"
 src=$(cd "$(dirname "$0")/.." && pwd)
 
 usage() {
@@ -42,7 +45,7 @@ peers() {
 launch() {
 	mkdir -p "$root/b$1"
 	"$root/bin/broker" -id "$1" -peers "$(peers)" -data "$root/b$1" \
-		-faults "$root/rules.json" >>"$root/b$1.out" 2>&1 &
+		-faults "$root/rules.json" >>"$log/b$1.out" 2>&1 &
 	echo $! >"$root/b$1.pid"
 }
 
@@ -51,7 +54,7 @@ launch() {
 # named a leader.
 launch_controller() {
 	"$root/bin/controller" -peers "$(peers)" -data "$root/c" \
-		-faults "$root/rules.json" >>"$root/c.out" 2>&1 &
+		-faults "$root/rules.json" >>"$log/c.out" 2>&1 &
 	echo $! >"$root/c.pid"
 	local i
 	for ((i = 0; i < 100; i++)); do

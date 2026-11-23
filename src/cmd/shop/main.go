@@ -789,6 +789,15 @@ func controllerState() (epoch uint64, leader int) {
 	return s.Epoch, s.Leader
 }
 
+// logDir is where process output lands: TIMBER_LOG_DIR when the demo
+// redirects it, otherwise the root.
+func logDir() string {
+	if dir := os.Getenv("TIMBER_LOG_DIR"); dir != "" {
+		return dir
+	}
+	return rootDir()
+}
+
 // rootDir is TIMBER_ROOT, where cluster.sh keeps pids, logs and rules.
 func rootDir() string {
 	if root := os.Getenv("TIMBER_ROOT"); root != "" {
@@ -864,12 +873,12 @@ func (d *dash) handleLogs(w http.ResponseWriter, req *http.Request) {
 	path := ""
 	if strings.HasPrefix(target, "b") {
 		if i, err := strconv.Atoi(target[1:]); err == nil && i >= 0 && i < d.brokers {
-			path = filepath.Join(rootDir(), fmt.Sprintf("b%d.out", i))
+			path = filepath.Join(logDir(), fmt.Sprintf("b%d.out", i))
 		}
 	} else if target == "c" {
-		path = filepath.Join(rootDir(), "c.out")
+		path = filepath.Join(logDir(), "c.out")
 	} else if target == "checkout" || target == "payment" || target == "shipping" || target == "email" || target == "dashboard" {
-		path = filepath.Join(rootDir(), target+".out")
+		path = filepath.Join(logDir(), target+".out")
 	}
 	if path == "" {
 		http.Error(w, "unknown target", http.StatusNotFound)

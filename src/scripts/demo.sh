@@ -17,6 +17,10 @@ root=${TIMBER_ROOT:-/tmp/timber}
 rate=${1:-1}
 web=$scripts/../cmd/shop/web
 state=$root/shop
+# Process logs land in the repo's demo/logs, handy during the presentation.
+export TIMBER_LOG_DIR="$(cd "$scripts/../.." && pwd)/demo/logs"
+mkdir -p "$TIMBER_LOG_DIR"
+rm -f "$TIMBER_LOG_DIR"/*.out
 mkdir -p "$state"
 
 # An orphaned run's services would interleave with this one's — two
@@ -39,7 +43,7 @@ start() { # start <role> [flags...]
 	local role=$1
 	shift
 	nohup "$root/bin/shop" -role "$role" -brokers "$peers" "$@" \
-		>>"$root/$role.out" 2>&1 &
+		>>"$TIMBER_LOG_DIR/$role.out" 2>&1 &
 	echo $! >"$root/shop-$role.pid"
 }
 
