@@ -464,6 +464,7 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, leader 
 	mux.HandleFunc("GET /api/stats", d.handleStats)
 	mux.HandleFunc("GET /api/events", d.handleEvents)
 	mux.HandleFunc("GET /api/replay", d.handleReplay(addrs))
+	mux.HandleFunc("GET /api/ledger", d.handleLedger(addrs))
 	mux.HandleFunc("POST /api/order", d.handleOrder(addrs))
 	mux.HandleFunc("POST /api/leader/kill", d.handleLeader("kill"))
 	mux.HandleFunc("POST /api/leader/restart", d.handleLeader("restart"))
@@ -586,6 +587,82 @@ func (d *dash) handleEvents(w http.ResponseWriter, req *http.Request) {
 			fmt.Fprintf(w, "data: %s\n\n", b)
 			fl.Flush()
 		}
+	}
+}
+
+// ledgerRow is one order's full path through the shop, rebuilt from the
+// log for the analytics view.
+type ledgerRow struct {
+	OrderID     string `json:"orderId"`
+	Item        string `json:"item"`
+	AmountCents int64  `json:"amountCents"`
+	Ordered     bool   `json:"ordered"`
+	Paid        bool   `json:"paid"`
+	Shipped     bool   `json:"shipped"`
+}
+
+// handleLedger replays all three topics from #0 and returns every order
+// with the stages it reached, plus the run's totals. It is the analytics
+// role's view, served to the dashboard's tab.
+func (d *dash) handleLedger(addrs []string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		c := open("ledger", addrs)
+		defer c.Close()
+		ordered := readAll(req.Context(), c, "orders")
+		paid := readAll(req.Context(), c, "payments")
+		shipped := readAll(req.Context(), c, "shipments")
+
+		rows := map[string]*ledgerRow{}
+		var ids []string
+		touch := func(o order) *ledgerRow {
+			r, ok := rows[o.OrderID]
+			if !ok {
+				r = &ledgerRow{OrderID: o.OrderID}
+				rows[o.OrderID] = r
+				ids = append(ids, o.OrderID)
+			}
+			return r
+		}
+		for _, o := range ordered {
+			r := touch(o)
+			r.Ordered, r.Item, r.AmountCents = true, o.Item, o.AmountCents
+		}
+		charged := map[string]bool{}
+		var unique, revenue int64
+		for _, o := range paid {
+			r := touch(o)
+			r.Paid = true
+			if r.Item == "" {
+				r.Item = o.Item
+			}
+			if r.AmountCents == 0 {
+				r.AmountCents = o.AmountCents
+			}
+			if !charged[o.OrderID] {
+				charged[o.OrderID] = true
+				unique++
+				revenue += o.AmountCents
+			}
+		}
+		for _, o := range shipped {
+			touch(o).Shipped = true
+		}
+		out := make([]ledgerRow, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, *rows[id])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"rows": out,
+			"totals": map[string]any{
+				"orders":        len(ordered),
+				"charges":       len(paid),
+				"uniqueCharges": unique,
+				"duplicates":    len(paid) - int(unique),
+				"shipments":     len(shipped),
+				"revenueCents":  revenue,
+			},
+		})
 	}
 }
 
