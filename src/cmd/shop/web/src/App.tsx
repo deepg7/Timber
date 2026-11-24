@@ -52,23 +52,12 @@ interface Ledger {
   };
 }
 
-interface Replay {
-  paymentsSeen: number;
-  uniqueOrders: number;
-  revenueCents: number;
-}
-
 const STAGES: { key: ShopEvent["stage"]; label: string }[] = [
   { key: "orders", label: "Orders" },
   { key: "payments", label: "Payments" },
   { key: "shipments", label: "Shipments" },
 ];
 
-const ITEMS = [
-  { item: "latte", amountCents: 450 },
-  { item: "espresso", amountCents: 300 },
-  { item: "croissant", amountCents: 380 },
-];
 
 const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 
@@ -233,9 +222,7 @@ function ClusterPanel() {
 export default function App() {
   const [stats, setStats] = useState<Stats>(BLANK);
   const [feed, setFeed] = useState<ShopEvent[]>([]);
-  const [replay, setReplay] = useState<Replay | null>(null);
   const [live, setLive] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [slider, setSlider] = useState<number | null>(null);
   const [filter, setFilter] = useState<"all" | ShopEvent["stage"]>("all");
@@ -278,25 +265,6 @@ export default function App() {
       es.close();
     };
   }, []);
-
-  const placeOrder = async () => {
-    const pick = ITEMS[Math.floor(Math.random() * ITEMS.length)];
-    await fetch("/api/order", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(pick),
-    });
-  };
-
-  const runReplay = async () => {
-    setBusy(true);
-    try {
-      const r = await fetch("/api/replay");
-      setReplay(await r.json());
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const act = (base: "leader" | "payment" | "checkout", a: "kill" | "restart") =>
     fetch(`/api/${base}/${a}`, { method: "POST" }).then(loadStats).catch(() => {});
@@ -406,18 +374,6 @@ export default function App() {
       </section>
 
       <section className="controls">
-        <button onClick={placeOrder} disabled={stall}>
-          Place order
-        </button>
-        <button onClick={runReplay} disabled={busy}>
-          {busy ? "Replaying…" : "Replay payments"}
-        </button>
-        <button className="danger" onClick={() => act("leader", "kill")} disabled={stats.leaderDown}>
-          {stats.leaderDown ? "Leader is down" : "Crash the leader (failover!)"}
-        </button>
-        <button onClick={() => act("leader", "restart")} disabled={!stats.leaderDown}>
-          Restart broker
-        </button>
         <button className="danger" onClick={() => act("payment", "kill")} disabled={stats.paymentDown}>
           {stats.paymentDown ? "Payment is down" : "Crash payment"}
         </button>
@@ -444,23 +400,6 @@ export default function App() {
           />
         </label>
       </section>
-
-      {replay && (
-        <section className="replay" role="status">
-          {replay.paymentsSeen > replay.uniqueOrders && (
-            <p className="chip">
-              ⚠ {replay.paymentsSeen - replay.uniqueOrders} duplicate charge
-              {replay.paymentsSeen - replay.uniqueOrders === 1 ? "" : "s"} removed
-            </p>
-          )}
-          <p>
-            Replayed <strong>payments #0 → #{replay.paymentsSeen - 1}</strong>{" "}
-            from the log: <strong>{replay.paymentsSeen}</strong> stored ·{" "}
-            <strong>{replay.uniqueOrders}</strong> unique orders · revenue{" "}
-            <strong>{money(replay.revenueCents)}</strong>
-          </p>
-        </section>
-      )}
 
       <section className="feed" aria-label="Live events">
         <div className="filters">
