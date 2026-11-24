@@ -51,19 +51,21 @@ type order struct {
 // stats is what the dashboard shows: the per-stage counts read from the
 // topics themselves, the exactly-once check, and the cluster facts.
 type stats struct {
-	Orders        int64  `json:"orders"`
-	Payments      int64  `json:"payments"`
-	Shipments     int64  `json:"shipments"`
-	UniqueCharges int64  `json:"uniqueCharges"`
-	RevenueCents  int64  `json:"revenueCents"`
-	Leader        int    `json:"leader"` // live: whoever the controller names, -1 = none
-	Epoch         uint64 `json:"epoch"`  // the current epoch from the controller
-	Brokers       int    `json:"brokers"`
-	LeaderDown    bool   `json:"leaderDown"`   // the dashboard crashed it via the button
-	PaymentDown   bool   `json:"paymentDown"`  // same, for the payment service
-	CheckoutDown  bool   `json:"checkoutDown"` // the stream has been stopped
-	LastOrderAt   int64  `json:"lastOrderAt"`  // unix ms, for the stall banner
-	AsOf          string `json:"asOf"`         // last topic number seen, per topic
+	Orders        int64   `json:"orders"`
+	UniqueOrders  int64   `json:"uniqueOrders"` // distinct order IDs
+	Payments      int64   `json:"payments"`
+	Shipments     int64   `json:"shipments"`
+	UniqueCharges int64   `json:"uniqueCharges"`
+	RevenueCents  int64   `json:"revenueCents"`
+	Leader        int     `json:"leader"` // live: whoever the controller names, -1 = none
+	Epoch         uint64  `json:"epoch"`  // the current epoch from the controller
+	Brokers       int     `json:"brokers"`
+	LeaderDown    bool    `json:"leaderDown"`   // the dashboard crashed it via the button
+	PaymentDown   bool    `json:"paymentDown"`  // same, for the payment service
+	CheckoutDown  bool    `json:"checkoutDown"` // the stream has been stopped
+	Rate          float64 `json:"rate"`         // the stream's orders per second
+	LastOrderAt   int64   `json:"lastOrderAt"`  // unix ms, for the stall banner
+	AsOf          string  `json:"asOf"`         // last topic number seen, per topic
 }
 
 // event is one committed record, pushed to the dashboard over SSE.
@@ -456,13 +458,14 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, scripts
 	defer c.Close()
 
 	d := &dash{
-		brokers: len(addrs),
-		scripts: scripts,
-		addrs:   addrs,
-		state:   state,
-		rate:    rate,
-		subs:    map[chan event]struct{}{},
-		unique:  map[string]bool{},
+		brokers:     len(addrs),
+		scripts:     scripts,
+		addrs:       addrs,
+		state:       state,
+		rate:        rate,
+		subs:        map[chan event]struct{}{},
+		unique:      map[string]bool{},
+		orderedOnce: map[string]bool{},
 	}
 
 	mux := http.NewServeMux()
@@ -484,6 +487,7 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, scripts
 	mux.HandleFunc("POST /api/payment/restart", d.handleRole("payment", "restart"))
 	mux.HandleFunc("POST /api/checkout/kill", d.handleRole("checkout", "kill"))
 	mux.HandleFunc("POST /api/checkout/restart", d.handleRole("checkout", "restart"))
+	mux.HandleFunc("POST /api/rate", d.handleRate)
 	if web != "" {
 		mux.Handle("/", http.FileServer(http.Dir(web)))
 	}
@@ -520,6 +524,7 @@ type dash struct {
 	st           stats
 	last         map[string]uint64 // per topic: the last topic number seen
 	unique       map[string]bool   // order IDs charged, for exactly-once
+	orderedOnce  map[string]bool   // order IDs seen on the orders topic
 	leaderDown   bool
 	paymentDown  bool
 	checkoutDown bool
@@ -543,6 +548,10 @@ func (d *dash) apply(rec timber.Record) {
 	switch rec.Topic {
 	case "orders":
 		d.st.Orders++
+		if !d.orderedOnce[o.OrderID] {
+			d.orderedOnce[o.OrderID] = true
+			d.st.UniqueOrders++
+		}
 		d.st.LastOrderAt = ev.At
 	case "payments":
 		d.st.Payments++
@@ -577,6 +586,10 @@ func (d *dash) handleStats(w http.ResponseWriter, req *http.Request) {
 	st.LeaderDown = d.leaderDown
 	st.PaymentDown = d.paymentDown
 	st.CheckoutDown = d.checkoutDown
+	st.UniqueOrders = d.st.UniqueOrders
+	d.mu.Lock()
+	st.Rate = d.rate
+	d.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(st)
 }
@@ -1019,50 +1032,14 @@ func (d *dash) handleLeader(action string) http.HandlerFunc {
 // is the drain: no new orders, and the services catch up on their own.
 func (d *dash) handleRole(role, action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		root := os.Getenv("TIMBER_ROOT")
-		if root == "" {
-			root = "/tmp/timber"
-		}
 		var err error
 		if action == "kill" {
-			b, readErr := os.ReadFile(filepath.Join(root, "shop-"+role+".pid"))
-			if readErr != nil {
-				http.Error(w, "no payment pid file — was payment started by demo.sh?", http.StatusConflict)
-				return
-			}
-			pid, conv := strconv.Atoi(strings.TrimSpace(string(b)))
-			if conv != nil {
-				http.Error(w, "bad pid file", http.StatusInternalServerError)
-				return
-			}
-			err = syscall.Kill(pid, syscall.SIGKILL)
+			err = d.killRole(role)
 		} else {
-			args := []string{"-role", role, "-brokers", strings.Join(d.addrs, ",")}
-			if d.state != "" {
-				args = append(args, "-state", d.state)
-			}
-			if role == "checkout" && d.rate > 0 {
-				args = append(args, "-rate", fmt.Sprintf("%g", d.rate))
-			}
-			cmd := exec.Command(filepath.Join(root, "bin", "shop"), args...)
-			cmd.Env = os.Environ()
-			out, outErr := os.OpenFile(filepath.Join(root, role+".out"),
-				os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-			if outErr == nil {
-				cmd.Stdout, cmd.Stderr = out, out
-			}
-			err = cmd.Start()
-			if outErr == nil {
-				out.Close() // Start duplicated the fd
-			}
-			if err == nil {
-				os.WriteFile(filepath.Join(root, "shop-"+role+".pid"),
-					[]byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
-				log.Printf("shop: dashboard restarted %s as pid %d", role, cmd.Process.Pid)
-			}
+			err = d.relaunch(role)
 		}
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, err.Error(), errStatus(err))
 			return
 		}
 		d.mu.Lock()
@@ -1075,6 +1052,106 @@ func (d *dash) handleRole(role, action string) http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	}
+}
+
+// errStatus picks the HTTP status for a role-control failure: 409 when
+// the complaint is about missing state, 500 otherwise.
+func errStatus(err error) int {
+	var conflict *stateError
+	if errors.As(err, &conflict) {
+		return http.StatusConflict
+	}
+	return http.StatusInternalServerError
+}
+
+// stateError marks failures caused by missing setup, like a pid file
+// nothing wrote.
+type stateError struct{ msg string }
+
+func (e *stateError) Error() string { return e.msg }
+
+// killRole SIGKILLs a role the script started, by the pid it recorded.
+func (d *dash) killRole(role string) error {
+	root := rootDir()
+	b, err := os.ReadFile(filepath.Join(root, "shop-"+role+".pid"))
+	if err != nil {
+		return &stateError{"no " + role + " pid file — was it started by demo.sh?"}
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return err
+	}
+	return syscall.Kill(pid, syscall.SIGKILL)
+}
+
+// relaunch starts a role again on the same brokers and state dir. A
+// checkout comes back at the current stream rate.
+func (d *dash) relaunch(role string) error {
+	root := rootDir()
+	args := []string{"-role", role, "-brokers", strings.Join(d.addrs, ",")}
+	if d.state != "" {
+		args = append(args, "-state", d.state)
+	}
+	if role == "checkout" && d.rate > 0 {
+		args = append(args, "-rate", fmt.Sprintf("%g", d.rate))
+	}
+	cmd := exec.Command(filepath.Join(root, "bin", "shop"), args...)
+	cmd.Env = os.Environ()
+	out, outErr := os.OpenFile(filepath.Join(root, role+".out"),
+		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if outErr == nil {
+		cmd.Stdout, cmd.Stderr = out, out
+	}
+	err := cmd.Start()
+	if outErr == nil {
+		out.Close() // Start duplicated the fd
+	}
+	if err != nil {
+		return err
+	}
+	os.WriteFile(filepath.Join(root, "shop-"+role+".pid"),
+		[]byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+	log.Printf("shop: dashboard restarted %s as pid %d", role, cmd.Process.Pid)
+	return nil
+}
+
+// setRate stores a new stream rate and relaunches a running checkout, so
+// the slider takes effect without stopping anything. A stopped stream
+// just picks the rate up at its next start.
+func (d *dash) setRate(rate float64) error {
+	if rate < 0.5 || rate > 50 {
+		return &stateError{"rate wants to be between 0.5 and 50 orders/s"}
+	}
+	d.mu.Lock()
+	d.rate = rate
+	running := !d.checkoutDown
+	d.mu.Unlock()
+	if !running {
+		return nil
+	}
+	// A rate change relaunches the checkout at the new speed; without
+	// the kill first, every change would leave another checkout running.
+	if err := d.killRole("checkout"); err != nil {
+		return err
+	}
+	return d.relaunch("checkout")
+}
+
+// handleRate is the stream-rate slider's endpoint.
+func (d *dash) handleRate(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		Rate float64 `json:"rate"`
+	}
+	if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+		http.Error(w, `want {"rate": orders-per-second}`, http.StatusBadRequest)
+		return
+	}
+	if err := d.setRate(body.Rate); err != nil {
+		http.Error(w, err.Error(), errStatus(err))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]float64{"rate": body.Rate})
 }
 
 // --- shared bits ---

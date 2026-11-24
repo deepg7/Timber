@@ -23,6 +23,8 @@ interface Stats {
   leaderDown: boolean;
   paymentDown: boolean;
   checkoutDown: boolean;
+  uniqueOrders: number;
+  rate: number;
   lastOrderAt: number;
   asOf: string;
 }
@@ -81,6 +83,8 @@ const BLANK: Stats = {
   leaderDown: false,
   paymentDown: false,
   checkoutDown: false,
+  uniqueOrders: 0,
+  rate: 1,
   lastOrderAt: 0,
   asOf: "",
 };
@@ -232,6 +236,7 @@ export default function App() {
   const [live, setLive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
+  const [slider, setSlider] = useState<number | null>(null);
   const [filter, setFilter] = useState<"all" | ShopEvent["stage"]>("all");
   const [view, setView] = useState<"live" | "analytics" | "cluster">("live");
   const [ledger, setLedger] = useState<Ledger | null>(null);
@@ -295,11 +300,24 @@ export default function App() {
   const act = (base: "leader" | "payment" | "checkout", a: "kill" | "restart") =>
     fetch(`/api/${base}/${a}`, { method: "POST" }).then(loadStats).catch(() => {});
 
-  const stall = stats.orders > 0 && now - stats.lastOrderAt > 3000;
+  const applyRate = () => {
+    if (slider == null) return;
+    fetch("/api/rate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rate: slider }),
+    }).then(loadStats).catch(() => {});
+  };
+
+  const shownRate = slider ?? stats.rate;
+  const stall =
+    !stats.checkoutDown && stats.orders > 0 && now - stats.lastOrderAt > 3000;
+  const draining =
+    stats.checkoutDown && stats.uniqueOrders > stats.uniqueCharges;
   const balanced =
-    stats.orders > 0 &&
-    stats.orders === stats.uniqueCharges &&
-    stats.orders === stats.shipments;
+    stats.uniqueOrders > 0 &&
+    stats.uniqueOrders === stats.uniqueCharges &&
+    stats.uniqueOrders === stats.shipments;
 
   return (
     <main className="viz">
@@ -335,9 +353,19 @@ export default function App() {
         <>
       {stall && (
         <section className="stall" role="alert">
-          ⚠ No new orders for 3s — publishes are stalled (the leader is
-          down?). Acked records stay in the log; orders resume when it
-          recovers.
+          ⚠ No new orders for 3s — publishes are stalled. Acked records
+          stay in the log; orders resume when it recovers. If you
+          partitioned or crashed brokers, heal and restart them under
+          Cluster.
+        </section>
+      )}
+
+      {draining && (
+        <section className="check" role="status">
+          draining — {stats.uniqueOrders - stats.uniqueCharges} order
+          {stats.orders - stats.uniqueCharges === 1 ? "" : "s"} still in
+          flight. If it stalls, the cluster is partitioned: heal under
+          Cluster.
         </section>
       )}
 
@@ -362,9 +390,9 @@ export default function App() {
         {stats.orders === 0
           ? "waiting for the first order…"
           : balanced
-            ? `✓ every order charged and shipped exactly once (${stats.orders})`
-            : `in flight: ${stats.orders - stats.uniqueCharges} uncharged, ${
-                stats.orders - stats.shipments
+            ? `✓ every order charged and shipped exactly once (${stats.uniqueOrders})`
+            : `in flight: ${stats.uniqueOrders - stats.uniqueCharges} uncharged, ${
+                stats.uniqueOrders - stats.shipments
               } unshipped`}
       </section>
 
@@ -393,6 +421,19 @@ export default function App() {
         <button onClick={() => act("checkout", "restart")} disabled={!stats.checkoutDown}>
           Start stream
         </button>
+        <label className="rate">
+          stream {shownRate} orders/s
+          <input
+            type="range"
+            min="0.5"
+            max="10"
+            step="0.5"
+            value={shownRate}
+            onChange={(e) => setSlider(Number(e.target.value))}
+            onMouseUp={applyRate}
+            onTouchEnd={applyRate}
+          />
+        </label>
       </section>
 
       {replay && (
