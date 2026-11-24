@@ -43,6 +43,7 @@ interface Ledger {
   rows: LedgerRow[];
   totals: {
     orders: number;
+    uniqueOrders: number;
     charges: number;
     uniqueCharges: number;
     duplicates: number;
@@ -504,6 +505,7 @@ export default function App() {
             </article>
             {[
               ["Orders", ledger?.totals.orders],
+              ["Unique orders", ledger?.totals.uniqueOrders],
               ["Charges", ledger?.totals.charges],
               ["Duplicates", ledger?.totals.duplicates],
               ["Shipments", ledger?.totals.shipments],

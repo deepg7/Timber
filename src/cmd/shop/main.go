@@ -727,6 +727,7 @@ func (d *dash) handleLedger(addrs []string) http.HandlerFunc {
 			"incomplete": incomplete,
 			"totals": map[string]any{
 				"orders":        len(ordered),
+				"uniqueOrders":  len(rows),
 				"charges":       len(paid),
 				"uniqueCharges": unique,
 				"duplicates":    len(paid) - int(unique),
