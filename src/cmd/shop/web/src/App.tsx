@@ -54,9 +54,9 @@ interface Ledger {
 }
 
 const STAGES: { key: ShopEvent["stage"]; label: string }[] = [
-  { key: "orders", label: "Orders" },
-  { key: "payments", label: "Payments" },
-  { key: "shipments", label: "Shipments" },
+  { key: "orders", label: "Orders (unique)" },
+  { key: "payments", label: "Payments (unique)" },
+  { key: "shipments", label: "Shipments (unique)" },
 ];
 
 
@@ -432,10 +432,10 @@ export default function App() {
               <p className="count">{money(ledger?.totals.revenueCents ?? 0)}</p>
             </article>
             {[
-              ["Orders", ledger?.totals.orders],
+              ["Order records", ledger?.totals.orders],
               ["Unique orders", ledger?.totals.uniqueOrders],
-              ["Charges", ledger?.totals.charges],
-              ["Duplicates", ledger?.totals.duplicates],
+              ["Charge records", ledger?.totals.charges],
+              ["Duplicate charges", ledger?.totals.duplicates],
               ["Shipments", ledger?.totals.shipments],
             ].map(([label, n]) => (
               <article key={label as string} className="tile">
