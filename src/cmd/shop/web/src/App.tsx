@@ -1,0 +1,215 @@
+import { useEffect, useState } from "react";
+
+interface ShopEvent {
+  stage: "orders" | "payments" | "shipments";
+  orderId: string;
+  item?: string;
+  amountCents: number;
+  at: number;
+  topic: string;
+  topicNum: number;
+  globalPos: number;
+}
+
+interface Stats {
+  orders: number;
+  payments: number;
+  shipments: number;
+  uniqueCharges: number;
+  revenueCents: number;
+  leader: number;
+  brokers: number;
+  lastOrderAt: number;
+  asOf: string;
+}
+
+interface Replay {
+  paymentsSeen: number;
+  uniqueOrders: number;
+  revenueCents: number;
+}
+
+const STAGES: { key: ShopEvent["stage"]; label: string }[] = [
+  { key: "orders", label: "Orders" },
+  { key: "payments", label: "Payments" },
+  { key: "shipments", label: "Shipments" },
+];
+
+const ITEMS = [
+  { item: "latte", amountCents: 450 },
+  { item: "espresso", amountCents: 300 },
+  { item: "croissant", amountCents: 380 },
+];
+
+const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+
+const BLANK: Stats = {
+  orders: 0,
+  payments: 0,
+  shipments: 0,
+  uniqueCharges: 0,
+  revenueCents: 0,
+  leader: 0,
+  brokers: 3,
+  lastOrderAt: 0,
+  asOf: "",
+};
+
+export default function App() {
+  const [stats, setStats] = useState<Stats>(BLANK);
+  const [feed, setFeed] = useState<ShopEvent[]>([]);
+  const [replay, setReplay] = useState<Replay | null>(null);
+  const [live, setLive] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [now, setNow] = useState(Date.now());
+
+  const loadStats = () =>
+    fetch("/api/stats").then((r) => r.json()).then(setStats).catch(() => {});
+
+  useEffect(() => {
+    loadStats();
+    const poll = setInterval(loadStats, 2000);
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    const es = new EventSource("/api/events");
+    es.onopen = () => setLive(true);
+    es.onerror = () => setLive(false);
+    es.onmessage = (m) => {
+      const ev: ShopEvent = JSON.parse(m.data);
+      setLive(true);
+      setFeed((f) => [ev, ...f].slice(0, 30));
+    };
+    return () => {
+      clearInterval(poll);
+      clearInterval(tick);
+      es.close();
+    };
+  }, []);
+
+  const placeOrder = async () => {
+    const pick = ITEMS[Math.floor(Math.random() * ITEMS.length)];
+    await fetch("/api/order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(pick),
+    });
+  };
+
+  const runReplay = async () => {
+    setBusy(true);
+    try {
+      const r = await fetch("/api/replay");
+      setReplay(await r.json());
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stall = stats.orders > 0 && now - stats.lastOrderAt > 3000;
+  const balanced =
+    stats.orders > 0 &&
+    stats.orders === stats.uniqueCharges &&
+    stats.orders === stats.shipments;
+
+  return (
+    <main className="viz">
+      <header>
+        <div>
+          <h1>Timber Shop</h1>
+          <p className="cluster">
+            {stats.brokers} brokers · leader b{stats.leader}
+          </p>
+        </div>
+        <span className={live ? "live" : "live down"}>
+          <i aria-hidden="true" />
+          {live ? "live" : "reconnecting"}
+        </span>
+      </header>
+
+      {stall && (
+        <section className="stall" role="alert">
+          ⚠ No new orders for 3s — publishes are stalled (the leader is
+          down?). Acked records stay in the log; orders resume when it
+          recovers.
+        </section>
+      )}
+
+      <section className="tiles">
+        {STAGES.map(({ key, label }) => (
+          <article key={key} className={`tile ${key}`}>
+            <h2>
+              <i className={`dot ${key}`} aria-hidden="true" />
+              {label}
+            </h2>
+            <p className="count">{stats[key].toLocaleString()}</p>
+          </article>
+        ))}
+      </section>
+
+      <p className="readers">
+        log read through {stats.asOf || "…"} · revenue{" "}
+        <strong>{money(stats.revenueCents)}</strong>
+      </p>
+
+      <section className={balanced ? "check ok" : "check"} role="status">
+        {stats.orders === 0
+          ? "waiting for the first order…"
+          : balanced
+            ? `✓ every order charged and shipped exactly once (${stats.orders})`
+            : `in flight: ${stats.orders - stats.uniqueCharges} uncharged, ${
+                stats.orders - stats.shipments
+              } unshipped`}
+      </section>
+
+      <section className="controls">
+        <button onClick={placeOrder} disabled={stall}>
+          Place order
+        </button>
+        <button onClick={runReplay} disabled={busy}>
+          {busy ? "Replaying…" : "Replay payments"}
+        </button>
+        <p className="hint">
+          Crash the leader: ./cluster.sh kill 0, then ./cluster.sh restart 0
+        </p>
+      </section>
+
+      {replay && (
+        <section className="replay" role="status">
+          {replay.paymentsSeen > replay.uniqueOrders && (
+            <p className="chip">
+              ⚠ {replay.paymentsSeen - replay.uniqueOrders} duplicate charge
+              {replay.paymentsSeen - replay.uniqueOrders === 1 ? "" : "s"} removed
+            </p>
+          )}
+          <p>
+            Replayed <strong>payments #0 → #{replay.paymentsSeen - 1}</strong>{" "}
+            from the log: <strong>{replay.paymentsSeen}</strong> stored ·{" "}
+            <strong>{replay.uniqueOrders}</strong> unique orders · revenue{" "}
+            <strong>{money(replay.revenueCents)}</strong>
+          </p>
+        </section>
+      )}
+
+      <section className="feed" aria-label="Live events">
+        {feed.length === 0 && <p className="empty">No events yet — place an order.</p>}
+        {feed.map((ev, i) => (
+          <div key={`${ev.at}-${ev.orderId}-${i}`} className="row">
+            <span className={`chip ${ev.stage}`}>
+              <i className={`dot ${ev.stage}`} aria-hidden="true" />
+              {STAGES.find((s) => s.key === ev.stage)?.label}
+            </span>
+            <span className="id">{ev.orderId}</span>
+            <span className="what">
+              {ev.item}
+              <em>
+                {ev.topic}#{ev.topicNum.toLocaleString()} · global{" "}
+                {ev.globalPos.toLocaleString()}
+              </em>
+            </span>
+            <span className="amount">{money(ev.amountCents)}</span>
+            <time>{new Date(ev.at).toLocaleTimeString()}</time>
+          </div>
+        ))}
+      </section>
+    </main>
+  );
+}

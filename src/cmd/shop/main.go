@@ -1,0 +1,652 @@
+// Command shop is the demo's backend: the online shop's services, one
+// process per role, talking only through Timber topics.
+//
+//	shop -role checkout   publishes orders (-rate for the script's stream)
+//	shop -role payment    reads orders, charges, publishes payments
+//	shop -role shipping   reads payments, publishes shipments
+//	shop -role email      reads payments+shipments, merges by global
+//	                      position, sends confirmations (simulated)
+//	shop -role analytics  replays payments from #0, removes duplicate
+//	                      charges by order ID, prints total revenue, exits
+//	shop -role dashboard  reads all three topics from #0, serves the React
+//	                      dashboard, its SSE feed and POST /api/order
+//
+// Payment and shipping rebuild the set of order IDs they have handled by
+// reading their own output topic at startup, so an order delivered again
+// after a crash or a duplicate is never handled twice. Reader positions
+// are saved per role and resumed on restart.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"p3/client"
+	"p3/timber"
+)
+
+// order is the payload on orders, and the fields payments and shipments
+// carry along.
+type order struct {
+	OrderID     string `json:"orderId"`
+	Item        string `json:"item"`
+	AmountCents int64  `json:"amountCents"`
+}
+
+// stats is what the dashboard shows: the per-stage counts read from the
+// topics themselves, the exactly-once check, and the cluster facts.
+type stats struct {
+	Orders        int64  `json:"orders"`
+	Payments      int64  `json:"payments"`
+	Shipments     int64  `json:"shipments"`
+	UniqueCharges int64  `json:"uniqueCharges"`
+	RevenueCents  int64  `json:"revenueCents"`
+	Leader        int    `json:"leader"`
+	Brokers       int    `json:"brokers"`
+	LastOrderAt   int64  `json:"lastOrderAt"` // unix ms, for the stall banner
+	AsOf          string `json:"asOf"`        // last topic number seen, per topic
+}
+
+// event is one committed record, pushed to the dashboard over SSE.
+type event struct {
+	Stage       string `json:"stage"` // orders, payments or shipments
+	OrderID     string `json:"orderId"`
+	Item        string `json:"item,omitempty"`
+	AmountCents int64  `json:"amountCents"`
+	At          int64  `json:"at"` // unix milliseconds
+	Topic       string `json:"topic"`
+	TopicNum    uint64 `json:"topicNum"`
+	GlobalPos   uint64 `json:"globalPos"`
+}
+
+func main() {
+	role := flag.String("role", "", "checkout, payment, shipping, email, analytics or dashboard")
+	brokers := flag.String("brokers", "127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002", "comma-separated broker addresses")
+	addr := flag.String("addr", ":8080", "dashboard: HTTP listen address")
+	web := flag.String("web", "", "dashboard: dir of dashboard files to serve at /")
+	rate := flag.Float64("rate", 0, "checkout: orders per second; 0 means only on request")
+	leader := flag.Int("leader", 0, "dashboard: leader index shown (live once take-over lands)")
+	state := flag.String("state", "", "dir for the readers' positions files; empty means never saved")
+	flag.Parse()
+
+	if *role == "" {
+		flag.Usage()
+		os.Exit(2)
+	}
+	addrs := strings.Split(*brokers, ",")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var err error
+	switch *role {
+	case "checkout":
+		err = runCheckout(ctx, addrs, *rate, *state)
+	case "payment":
+		err = runPayment(ctx, addrs, *state)
+	case "shipping":
+		err = runShipping(ctx, addrs, *state)
+	case "email":
+		err = runEmail(ctx, addrs, *state)
+	case "analytics":
+		err = runAnalytics(ctx, addrs)
+	case "dashboard":
+		err = runDashboard(ctx, addrs, *addr, *web, *leader)
+	default:
+		err = fmt.Errorf("unknown role %q", *role)
+	}
+	if err != nil && ctx.Err() == nil {
+		log.Fatalf("shop: %s: %v", *role, err)
+	}
+}
+
+func open(name string, addrs []string) *client.Client {
+	c, err := client.New(addrs, client.Options{})
+	if err != nil {
+		log.Fatalf("shop: %s: %v", name, err)
+	}
+	return c
+}
+
+// stall logs the start of an outage once per loop, so a dead leader
+// floods neither the log nor the terminal.
+func stall(down *bool, who string) {
+	if !*down {
+		*down = true
+		log.Printf("shop: %s: publishes failing; retrying", who)
+	}
+}
+
+// retry sleeps past a failed second while the shop is still up.
+func retry(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+	}
+}
+
+// positionsPath is where a role saves its reader positions.
+func positionsPath(state, role string) string {
+	if state == "" {
+		return ""
+	}
+	return filepath.Join(state, role+"-positions.json")
+}
+
+// openReader resumes a role's positions file when there is one, otherwise
+// it starts the topics at #0.
+func openReader(c *client.Client, state, role string, topics ...string) (*client.Reader, string) {
+	path := positionsPath(state, role)
+	if path != "" {
+		if r, err := c.Resume(path); err == nil {
+			log.Printf("shop: %s resumed its position", role)
+			return r, path
+		}
+		os.MkdirAll(state, 0o755)
+	}
+	from := map[string]uint64{}
+	for _, t := range topics {
+		from[t] = 0
+	}
+	return c.NewReader(from), path
+}
+
+// --- checkout ---
+
+// runCheckout publishes orders: one every 1/rate seconds while rate is
+// set, plus HTTP POST /api/order when an addr is given.
+func runCheckout(ctx context.Context, addrs []string, rate float64, state string) error {
+	c := open("checkout", addrs)
+	defer c.Close()
+	s := &publisher{client: c, start: time.Now().UnixMilli()}
+
+	if rate > 0 {
+		items := []order{
+			{Item: "latte", AmountCents: 450},
+			{Item: "espresso", AmountCents: 300},
+			{Item: "croissant", AmountCents: 380},
+		}
+		d := time.Duration(float64(time.Second) / rate)
+		go func() {
+			i, down := 0, false
+			for ctx.Err() == nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(d):
+				}
+				if _, err := s.place(ctx, items[i%len(items)]); err != nil {
+					stall(&down, "checkout")
+					retry(ctx)
+					continue
+				}
+				down = false
+				i++
+			}
+		}()
+	}
+
+	<-ctx.Done() // the rate loop runs until the shop shuts down
+	return nil
+}
+
+// publisher places orders, with IDs that carry the process's start time so
+// a restarted checkout never reissues another's IDs.
+type publisher struct {
+	client *client.Client
+	start  int64
+	seq    int64
+	mu     sync.Mutex
+}
+
+func (p *publisher) place(ctx context.Context, o order) (order, error) {
+	p.mu.Lock()
+	p.seq++
+	o.OrderID = fmt.Sprintf("o-%d-%d", p.start, p.seq)
+	p.mu.Unlock()
+	b, err := json.Marshal(o)
+	if err != nil {
+		return o, err
+	}
+	if _, err := p.client.Publish(ctx, "orders", b); err != nil {
+		return o, err
+	}
+	return o, nil
+}
+
+// --- payment ---
+
+// runPayment reads orders, charges (simulated) and publishes payments. At
+// startup it rebuilds the set of orders it has already charged by reading
+// payments from #0, so an order delivered again is never charged twice.
+func runPayment(ctx context.Context, addrs []string, state string) error {
+	c := open("payment", addrs)
+	defer c.Close()
+
+	charged := map[string]bool{}
+	for _, o := range readAll(ctx, c, "payments") {
+		charged[o.OrderID] = true
+	}
+	log.Printf("shop: payment rebuilt %d charged order(s) from payments", len(charged))
+
+	r, path := openReader(c, state, "payment", "orders")
+	defer r.Close()
+	down := false
+	for ctx.Err() == nil {
+		recs, err := r.Next(ctx)
+		if err != nil {
+			stall(&down, "payment")
+			retry(ctx)
+			continue
+		}
+		for !chargeBatch(ctx, c, recs, charged, &down) && ctx.Err() == nil {
+			retry(ctx)
+		}
+		down = false
+		save(r, path)
+	}
+	return nil
+}
+
+// chargeBatch charges each order the payment service has not charged yet.
+// It returns false when a publish failed, so the caller retries the whole
+// batch — an order that published before the failure is already in
+// charged and is skipped on the retry.
+func chargeBatch(ctx context.Context, c *client.Client, recs []timber.Record, charged map[string]bool, down *bool) bool {
+	for _, rec := range recs {
+		var o order
+		if json.Unmarshal(rec.Data, &o) != nil || o.OrderID == "" || charged[o.OrderID] {
+			continue
+		}
+		time.Sleep(150 * time.Millisecond) // the charge
+		b, _ := json.Marshal(o)
+		if _, err := c.Publish(ctx, "payments", b); err != nil {
+			stall(down, "payment")
+			return false
+		}
+		charged[o.OrderID] = true
+		log.Printf("shop: payment charged %s (%s)", o.OrderID, o.Item)
+	}
+	return true
+}
+
+// --- shipping ---
+
+// runShipping reads payments and publishes shipments, skipping orders it
+// has already shipped, rebuilt from shipments the same way as payment.
+func runShipping(ctx context.Context, addrs []string, state string) error {
+	c := open("shipping", addrs)
+	defer c.Close()
+
+	shipped := map[string]bool{}
+	for _, o := range readAll(ctx, c, "shipments") {
+		shipped[o.OrderID] = true
+	}
+	log.Printf("shop: shipping rebuilt %d shipped order(s) from shipments", len(shipped))
+
+	r, path := openReader(c, state, "shipping", "payments")
+	defer r.Close()
+	down := false
+	for ctx.Err() == nil {
+		recs, err := r.Next(ctx)
+		if err != nil {
+			stall(&down, "shipping")
+			retry(ctx)
+			continue
+		}
+		for !shipBatch(ctx, c, recs, shipped, &down) && ctx.Err() == nil {
+			retry(ctx)
+		}
+		down = false
+		save(r, path)
+	}
+	return nil
+}
+
+func shipBatch(ctx context.Context, c *client.Client, recs []timber.Record, shipped map[string]bool, down *bool) bool {
+	for _, rec := range recs {
+		var o order
+		if json.Unmarshal(rec.Data, &o) != nil || o.OrderID == "" || shipped[o.OrderID] {
+			continue
+		}
+		b, _ := json.Marshal(order{OrderID: o.OrderID, Item: o.Item})
+		if _, err := c.Publish(ctx, "shipments", b); err != nil {
+			stall(down, "shipping")
+			return false
+		}
+		shipped[o.OrderID] = true
+	}
+	return true
+}
+
+// --- email ---
+
+// runEmail reads payments and shipments in one stream — the broker merges
+// them by global position — and sends confirmations (simulated), so a
+// customer always gets the payment email before the shipping email.
+func runEmail(ctx context.Context, addrs []string, state string) error {
+	c := open("email", addrs)
+	defer c.Close()
+	r, path := openReader(c, state, "email", "payments", "shipments")
+	defer r.Close()
+
+	sent := map[string]bool{} // per order+topic: which confirmations went out
+	for ctx.Err() == nil {
+		recs, err := r.Next(ctx)
+		if err != nil {
+			retry(ctx)
+			continue
+		}
+		// Two passes per batch — payments first — keep payment-before-
+		// shipping per order, even when a duplicate breaks the global
+		// order or a batch boundary falls between the two records.
+		for _, pass := range []string{"payments", "shipments"} {
+			for _, rec := range recs {
+				if rec.Topic != pass {
+					continue
+				}
+				var o order
+				if json.Unmarshal(rec.Data, &o) != nil || o.OrderID == "" {
+					continue
+				}
+				key := o.OrderID + "/" + rec.Topic
+				if sent[key] {
+					continue
+				}
+				sent[key] = true
+				log.Printf("shop: email sent the %s confirmation for %s", strings.TrimSuffix(rec.Topic, "s"), o.OrderID)
+			}
+		}
+		save(r, path)
+	}
+	return nil
+}
+
+// --- analytics ---
+
+// runAnalytics replays payments from #0, removes duplicate charges by
+// order ID, and prints the revenue. It exits when it has caught up.
+func runAnalytics(ctx context.Context, addrs []string) error {
+	c := open("analytics", addrs)
+	defer c.Close()
+	raw := readAll(ctx, c, "payments", 15*time.Second)
+	unique, revenue := dedupe(raw)
+	fmt.Printf("analytics: %d payments stored, %d unique orders, revenue $%.2f\n",
+		len(raw), unique, float64(revenue)/100)
+	return nil
+}
+
+// readAll replays a topic from #0 until it is caught up (an empty long
+// poll) or timeout has passed. It is the rebuild side of the exactly-once
+// sets and the whole of analytics.
+func readAll(ctx context.Context, c *client.Client, topic string, timeout ...time.Duration) []order {
+	limit := 5 * time.Second
+	if len(timeout) > 0 {
+		limit = timeout[0]
+	}
+	r := c.NewReader(map[string]uint64{topic: 0})
+	defer r.Close()
+	deadline := time.Now().Add(limit)
+	var out []order
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		rctx, cancel := context.WithTimeout(ctx, time.Second)
+		recs, err := r.Next(rctx)
+		cancel()
+		if err != nil {
+			break
+		}
+		if len(recs) == 0 {
+			break // caught up: the long poll came back empty
+		}
+		for _, rec := range recs {
+			if rec.Topic != topic {
+				continue
+			}
+			var o order
+			if json.Unmarshal(rec.Data, &o) == nil && o.OrderID != "" {
+				out = append(out, o)
+			}
+		}
+	}
+	return out
+}
+
+// dedupe collapses a payments replay to the first charge per order.
+func dedupe(raw []order) (unique int64, revenueCents int64) {
+	seen := map[string]bool{}
+	for _, o := range raw {
+		if seen[o.OrderID] {
+			continue
+		}
+		seen[o.OrderID] = true
+		unique++
+		revenueCents += o.AmountCents
+	}
+	return unique, revenueCents
+}
+
+// --- dashboard ---
+
+// runDashboard reads orders, payments and shipments from #0 in one stream
+// (the broker merges them by global position) and serves the React
+// dashboard, its stats and its SSE feed. The counts come from the topics
+// themselves, so they are the whole run's numbers, not one process's.
+func runDashboard(ctx context.Context, addrs []string, addr, web string, leader int) error {
+	c := open("dashboard", addrs)
+	defer c.Close()
+
+	d := &dash{
+		leader:  leader,
+		brokers: len(addrs),
+		subs:    map[chan event]struct{}{},
+		unique:  map[string]bool{},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/stats", d.handleStats)
+	mux.HandleFunc("GET /api/events", d.handleEvents)
+	mux.HandleFunc("GET /api/replay", d.handleReplay(addrs))
+	mux.HandleFunc("POST /api/order", d.handleOrder(addrs))
+	if web != "" {
+		mux.Handle("/", http.FileServer(http.Dir(web)))
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- listen(ctx, mux, addr) }()
+
+	// The dashboard is just another consumer: every committed record on
+	// the three topics updates the counts and the live feed.
+	r := c.NewReader(map[string]uint64{"orders": 0, "payments": 0, "shipments": 0})
+	defer r.Close()
+	for ctx.Err() == nil {
+		recs, err := r.Next(ctx)
+		if err != nil {
+			retry(ctx)
+			continue
+		}
+		for _, rec := range recs {
+			d.apply(rec)
+		}
+	}
+	return <-errCh
+}
+
+// dash is the dashboard's view of the log.
+type dash struct {
+	leader  int
+	brokers int
+
+	mu     sync.Mutex
+	st     stats
+	last   map[string]uint64 // per topic: the last topic number seen
+	unique map[string]bool   // order IDs charged, for exactly-once
+	subs   map[chan event]struct{}
+}
+
+// apply folds one committed record into the counts and pushes the event.
+func (d *dash) apply(rec timber.Record) {
+	var o order
+	json.Unmarshal(rec.Data, &o)
+	if o.OrderID == "" {
+		return
+	}
+	ev := event{
+		Stage: rec.Topic, OrderID: o.OrderID, Item: o.Item,
+		AmountCents: o.AmountCents, At: time.Now().UnixMilli(),
+		Topic: rec.Topic, TopicNum: rec.TopicNum, GlobalPos: rec.GlobalPos,
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch rec.Topic {
+	case "orders":
+		d.st.Orders++
+		d.st.LastOrderAt = ev.At
+	case "payments":
+		d.st.Payments++
+		if !d.unique[o.OrderID] {
+			d.unique[o.OrderID] = true
+			d.st.UniqueCharges++
+			d.st.RevenueCents += o.AmountCents
+		}
+	case "shipments":
+		d.st.Shipments++
+	}
+	if d.last == nil {
+		d.last = map[string]uint64{}
+	}
+	d.last[rec.Topic] = rec.TopicNum
+	d.st.AsOf = fmt.Sprintf("orders#%d payments#%d shipments#%d",
+		d.last["orders"], d.last["payments"], d.last["shipments"])
+	for ch := range d.subs {
+		select {
+		case ch <- ev:
+		default: // a slow dashboard misses events rather than slows the shop
+		}
+	}
+}
+
+func (d *dash) handleStats(w http.ResponseWriter, req *http.Request) {
+	d.mu.Lock()
+	st := d.st
+	d.mu.Unlock()
+	st.Leader = d.leader
+	st.Brokers = d.brokers
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(st)
+}
+
+// handleEvents streams every committed record as server-sent events.
+func (d *dash) handleEvents(w http.ResponseWriter, req *http.Request) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	ch := make(chan event, 32)
+	d.mu.Lock()
+	d.subs[ch] = struct{}{}
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.subs, ch)
+		d.mu.Unlock()
+	}()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	fmt.Fprint(w, "retry: 1000\n\n")
+	fl.Flush()
+	for {
+		select {
+		case <-req.Context().Done():
+			return
+		case ev := <-ch:
+			b, _ := json.Marshal(ev)
+			fmt.Fprintf(w, "data: %s\n\n", b)
+			fl.Flush()
+		}
+	}
+}
+
+// handleReplay runs the analytics role's replay on demand: payments from
+// #0, duplicates removed, revenue computed from the log alone.
+func (d *dash) handleReplay(addrs []string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		c := open("replay", addrs)
+		defer c.Close()
+		raw := readAll(req.Context(), c, "payments")
+		unique, revenue := dedupe(raw)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]int64{
+			"paymentsSeen": int64(len(raw)),
+			"uniqueOrders": unique,
+			"revenueCents": revenue,
+		})
+	}
+}
+
+// handleOrder publishes an order straight from the dashboard, so the
+// Place order button works while the checkout role is down.
+func (d *dash) handleOrder(addrs []string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		var o order
+		if err := json.NewDecoder(req.Body).Decode(&o); err != nil || o.Item == "" {
+			http.Error(w, `want {"item": ..., "amountCents": n}`, http.StatusBadRequest)
+			return
+		}
+		if o.AmountCents == 0 {
+			o.AmountCents = 250
+		}
+		c := open("order", addrs)
+		defer c.Close()
+		p := &publisher{client: c, start: time.Now().UnixMilli()}
+		o, err := p.place(req.Context(), o)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(o)
+	}
+}
+
+// --- shared bits ---
+
+func save(r *client.Reader, path string) {
+	if path == "" {
+		return
+	}
+	if err := r.SavePosition(path); err != nil {
+		log.Printf("shop: save positions: %v", err)
+	}
+}
+
+// listen serves mux on addr until ctx is done; an empty addr means do not
+// serve (a checkout without an addr just runs its loops).
+func listen(ctx context.Context, mux *http.ServeMux, addr string) error {
+	if addr == "" {
+		<-ctx.Done()
+		return nil
+	}
+	srv := &http.Server{Addr: addr, Handler: mux}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srv.Shutdown(shutdownCtx)
+	}()
+	log.Printf("shop: serving %s", addr)
+	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
