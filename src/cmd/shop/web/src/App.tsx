@@ -18,6 +18,7 @@ interface Stats {
   uniqueCharges: number;
   revenueCents: number;
   leader: number;
+  epoch: number;
   brokers: number;
   leaderDown: boolean;
   paymentDown: boolean;
@@ -73,13 +74,154 @@ const BLANK: Stats = {
   shipments: 0,
   uniqueCharges: 0,
   revenueCents: 0,
-  leader: 0,
+  leader: -1,
+  epoch: 0,
   brokers: 3,
   leaderDown: false,
   paymentDown: false,
   lastOrderAt: 0,
   asOf: "",
 };
+
+const LOG_TARGETS = ["b0", "b1", "b2", "c", "checkout", "payment", "shipping", "email"];
+
+// ClusterPanel is the ops view: every broker with crash/restart, the
+// fault-rules editor (brokers reread the file every 100 ms), each
+// process's log, and per-topic replay from #0.
+function ClusterPanel() {
+  const [cluster, setCluster] = useState<any>(null);
+  const [rules, setRules] = useState("");
+  const [msg, setMsg] = useState("");
+  const [logTarget, setLogTarget] = useState("b0");
+  const [logText, setLogText] = useState("");
+  const [topic, setTopic] = useState("orders");
+  const [records, setRecords] = useState<any[]>([]);
+
+  useEffect(() => {
+    const load = () => fetch("/api/cluster").then((r) => r.json()).then(setCluster).catch(() => {});
+    load();
+    const t = setInterval(load, 2000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => {
+    fetch("/api/rules").then((r) => r.json()).then((j) => setRules(JSON.stringify(j, null, 2))).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const load = () => fetch(`/api/logs?target=${logTarget}`).then((r) => r.text()).then(setLogText).catch(() => {});
+    load();
+    const t = setInterval(load, 2000);
+    return () => clearInterval(t);
+  }, [logTarget]);
+
+  useEffect(() => {
+    fetch(`/api/topic?name=${topic}`).then((r) => r.json()).then((j) => setRecords(j.records ?? [])).catch(() => {});
+  }, [topic]);
+
+  const brokerAct = (i: number, a: string) =>
+    fetch(`/api/broker/${i}/${a}`, { method: "POST" }).catch(() => {});
+
+  const applyRules = async () => {
+    const r = await fetch("/api/rules", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: rules,
+    });
+    setMsg(r.ok ? "applied — brokers reread the file every 100 ms" : `rejected: ${await r.text()}`);
+  };
+
+  const preset = (o: object) => setRules(JSON.stringify(o, null, 2));
+
+  return (
+    <section>
+      <h3 className="sect">Brokers</h3>
+      <div className="broker-row">
+        {(cluster?.brokers ?? []).map((b: any) => (
+          <span key={b.i} className="broker">
+            <span className={b.alive ? "live" : "live down"}>
+              <i aria-hidden="true" />
+              b{b.i}
+            </span>
+            {b.leader && <span className="chip orders">leader</span>}
+            <button onClick={() => brokerAct(b.i, "kill")} disabled={!b.alive}>crash</button>
+            <button onClick={() => brokerAct(b.i, "restart")} disabled={b.alive}>restart</button>
+          </span>
+        ))}
+        <span className="broker">
+          <span className={cluster?.controller ? "live" : "live down"}>
+            <i aria-hidden="true" />
+            controller
+          </span>
+        </span>
+      </div>
+
+      <h3 className="sect">Link rules</h3>
+      <p className="hint">
+        Per link: block, drop [0–1], dup, delay, jitter — brokers reread the
+        file every 100 ms.
+      </p>
+      <textarea className="rules" rows={6} value={rules} onChange={(e) => setRules(e.target.value)} spellCheck={false} />
+      <div className="controls">
+        <button onClick={applyRules}>Apply rules</button>
+        <button onClick={() => preset({})}>Heal all</button>
+        <button onClick={() => preset({ "b0->b1": { delay: "5ms" }, "b1->b0": { delay: "5ms" } })}>
+          Slow b0↔b1 5ms
+        </button>
+        <button onClick={() => preset({ "b0->b1": { block: true }, "b1->b0": { block: true } })}>
+          Partition b0↔b1
+        </button>
+        <button onClick={() => preset({ "b0->b1": { drop: 0.3 } })}>Drop 30% b0→b1</button>
+        {msg && <p className="hint">{msg}</p>}
+      </div>
+
+      <h3 className="sect">Logs</h3>
+      <div className="controls">
+        <select value={logTarget} onChange={(e) => setLogTarget(e.target.value)}>
+          {LOG_TARGETS.map((t) => (
+            <option key={t}>{t}</option>
+          ))}
+        </select>
+      </div>
+      <pre className="logbox">{logText.slice(-4000)}</pre>
+
+      <h3 className="sect">Topics</h3>
+      <div className="controls">
+        <select value={topic} onChange={(e) => setTopic(e.target.value)}>
+          <option>orders</option>
+          <option>payments</option>
+          <option>shipments</option>
+        </select>
+        <p className="hint">
+          replayed from #0 · {records.length} records · the __epoch__ topic
+          is reserved — brokers reject client reads of it by design
+        </p>
+      </div>
+      <table className="ltable">
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>global</th>
+            <th>publisher</th>
+            <th>seq</th>
+            <th>data</th>
+          </tr>
+        </thead>
+        <tbody>
+          {records.map((r) => (
+            <tr key={r.num}>
+              <td className="mono">{r.num}</td>
+              <td className="mono">{r.globalPos}</td>
+              <td className="mono">{r.publisherID}</td>
+              <td className="mono">{r.seq}</td>
+              <td className="mono cut">{r.data}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
 
 export default function App() {
   const [stats, setStats] = useState<Stats>(BLANK);
@@ -89,7 +231,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
   const [filter, setFilter] = useState<"all" | ShopEvent["stage"]>("all");
-  const [view, setView] = useState<"live" | "analytics">("live");
+  const [view, setView] = useState<"live" | "analytics" | "cluster">("live");
   const [ledger, setLedger] = useState<Ledger | null>(null);
   const [ledgerBusy, setLedgerBusy] = useState(false);
 
@@ -102,7 +244,7 @@ export default function App() {
       .finally(() => setLedgerBusy(false));
   };
 
-  const openView = (v: "live" | "analytics") => {
+  const openView = (v: "live" | "analytics" | "cluster") => {
     setView(v);
     if (v === "analytics") loadLedger();
   };
@@ -163,7 +305,10 @@ export default function App() {
         <div>
           <h1>Timber Shop</h1>
           <p className="cluster">
-            {stats.brokers} brokers · leader b{stats.leader}
+            {stats.brokers} brokers ·{" "}
+            {stats.leader < 0
+              ? "waiting for a leader"
+              : `leader b${stats.leader} · epoch ${stats.epoch}`}
           </p>
         </div>
         <span className={live ? "live" : "live down"}>
@@ -178,6 +323,9 @@ export default function App() {
         </button>
         <button className={view === "analytics" ? "view on" : "view"} onClick={() => openView("analytics")}>
           Analytics
+        </button>
+        <button className={view === "cluster" ? "view on" : "view"} onClick={() => openView("cluster")}>
+          Cluster
         </button>
       </nav>
 
@@ -226,10 +374,10 @@ export default function App() {
           {busy ? "Replaying…" : "Replay payments"}
         </button>
         <button className="danger" onClick={() => act("leader", "kill")} disabled={stats.leaderDown}>
-          {stats.leaderDown ? "Leader is down" : "Crash the leader"}
+          {stats.leaderDown ? "Leader is down" : "Crash the leader (failover!)"}
         </button>
         <button onClick={() => act("leader", "restart")} disabled={!stats.leaderDown}>
-          Restart leader
+          Restart broker
         </button>
         <button className="danger" onClick={() => act("payment", "kill")} disabled={stats.paymentDown}>
           {stats.paymentDown ? "Payment is down" : "Crash payment"}
@@ -287,6 +435,8 @@ export default function App() {
       </>
 
       )}
+
+      {view === "cluster" && <ClusterPanel />}
 
       {view === "analytics" && (
         <section className="ledger">

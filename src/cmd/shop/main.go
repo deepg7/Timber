@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"p3/client"
+	"p3/faultnet"
 	"p3/timber"
 )
 
@@ -55,7 +56,8 @@ type stats struct {
 	Shipments     int64  `json:"shipments"`
 	UniqueCharges int64  `json:"uniqueCharges"`
 	RevenueCents  int64  `json:"revenueCents"`
-	Leader        int    `json:"leader"`
+	Leader        int    `json:"leader"` // live: whoever the controller names, -1 = none
+	Epoch         uint64 `json:"epoch"`  // the current epoch from the controller
 	Brokers       int    `json:"brokers"`
 	LeaderDown    bool   `json:"leaderDown"`  // the dashboard crashed it via the button
 	PaymentDown   bool   `json:"paymentDown"` // same, for the payment service
@@ -81,7 +83,6 @@ func main() {
 	addr := flag.String("addr", ":8080", "dashboard: HTTP listen address")
 	web := flag.String("web", "", "dashboard: dir of dashboard files to serve at /")
 	rate := flag.Float64("rate", 0, "checkout: orders per second; 0 means only on request")
-	leader := flag.Int("leader", 0, "dashboard: leader index shown (live once take-over lands)")
 	scripts := flag.String("scripts", "", "dashboard: scripts dir holding cluster.sh; enables the crash/restart-leader buttons")
 	state := flag.String("state", "", "dir for the readers' positions files; empty means never saved")
 	flag.Parse()
@@ -107,7 +108,7 @@ func main() {
 	case "analytics":
 		err = runAnalytics(ctx, addrs)
 	case "dashboard":
-		err = runDashboard(ctx, addrs, *addr, *web, *leader, *scripts, *state)
+		err = runDashboard(ctx, addrs, *addr, *web, *scripts, *state)
 	default:
 		err = fmt.Errorf("unknown role %q", *role)
 	}
@@ -449,12 +450,11 @@ func dedupe(raw []order) (unique int64, revenueCents int64) {
 // (the broker merges them by global position) and serves the React
 // dashboard, its stats and its SSE feed. The counts come from the topics
 // themselves, so they are the whole run's numbers, not one process's.
-func runDashboard(ctx context.Context, addrs []string, addr, web string, leader int, scripts, state string) error {
+func runDashboard(ctx context.Context, addrs []string, addr, web string, scripts, state string) error {
 	c := open("dashboard", addrs)
 	defer c.Close()
 
 	d := &dash{
-		leader:  leader,
 		brokers: len(addrs),
 		scripts: scripts,
 		addrs:   addrs,
@@ -468,6 +468,13 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, leader 
 	mux.HandleFunc("GET /api/events", d.handleEvents)
 	mux.HandleFunc("GET /api/replay", d.handleReplay(addrs))
 	mux.HandleFunc("GET /api/ledger", d.handleLedger(addrs))
+	mux.HandleFunc("GET /api/cluster", d.handleCluster)
+	mux.HandleFunc("POST /api/broker/{i}/kill", d.handleBroker("kill"))
+	mux.HandleFunc("POST /api/broker/{i}/restart", d.handleBroker("restart"))
+	mux.HandleFunc("GET /api/logs", d.handleLogs)
+	mux.HandleFunc("GET /api/rules", d.handleRulesGet)
+	mux.HandleFunc("PUT /api/rules", d.handleRulesPut)
+	mux.HandleFunc("GET /api/topic", d.handleTopic)
 	mux.HandleFunc("POST /api/order", d.handleOrder(addrs))
 	mux.HandleFunc("POST /api/leader/kill", d.handleLeader("kill"))
 	mux.HandleFunc("POST /api/leader/restart", d.handleLeader("restart"))
@@ -498,11 +505,11 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, leader 
 
 // dash is the dashboard's view of the log.
 type dash struct {
-	leader  int
-	brokers int
-	scripts string // cluster.sh's dir; crash/restart buttons are off without it
-	addrs   []string
-	state   string // the demo's positions dir, reused when relaunching payment
+	brokers   int
+	killedIdx int    // the broker the crash button killed, for its restart
+	scripts   string // cluster.sh's dir; crash/restart buttons are off without it
+	addrs     []string
+	state     string // the demo's positions dir, reused when relaunching payment
 
 	mu          sync.Mutex
 	st          stats
@@ -559,8 +566,8 @@ func (d *dash) handleStats(w http.ResponseWriter, req *http.Request) {
 	d.mu.Lock()
 	st := d.st
 	d.mu.Unlock()
-	st.Leader = d.leader
 	st.Brokers = d.brokers
+	st.Epoch, st.Leader = controllerState()
 	st.LeaderDown = d.leaderDown
 	st.PaymentDown = d.paymentDown
 	w.Header().Set("Content-Type", "application/json")
@@ -752,6 +759,244 @@ func (d *dash) handleOrder(addrs []string) http.HandlerFunc {
 	}
 }
 
+// controllerState reads the controller's saved {Epoch, Leader} from its
+// state file, which is the live answer to who leads and in which epoch.
+// Leader is -1 when no file exists or nothing is named yet.
+func controllerState() (epoch uint64, leader int) {
+	leader = -1
+	root := os.Getenv("TIMBER_ROOT")
+	if root == "" {
+		root = "/tmp/timber"
+	}
+	b, err := os.ReadFile(filepath.Join(root, "c", "controller-state"))
+	if err != nil {
+		return 0, leader
+	}
+	var s struct {
+		Epoch  uint64 `json:"Epoch"`
+		Leader int    `json:"Leader"`
+	}
+	if json.Unmarshal(b, &s) != nil {
+		return 0, leader
+	}
+	return s.Epoch, s.Leader
+}
+
+// rootDir is TIMBER_ROOT, where cluster.sh keeps pids, logs and rules.
+func rootDir() string {
+	if root := os.Getenv("TIMBER_ROOT"); root != "" {
+		return root
+	}
+	return "/tmp/timber"
+}
+
+// pidAlive reports whether the process a cluster.sh pid file names is
+// still running.
+func pidAlive(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		return false
+	}
+	return syscall.Kill(pid, 0) == nil
+}
+
+// handleCluster reports every broker's liveness, who leads and in which
+// epoch, and the controller's liveness — the cluster tab's data.
+func (d *dash) handleCluster(w http.ResponseWriter, req *http.Request) {
+	root := rootDir()
+	type row struct {
+		I      int  `json:"i"`
+		Alive  bool `json:"alive"`
+		Leader bool `json:"leader"`
+	}
+	epoch, leader := controllerState()
+	var rows []row
+	for i := range d.brokers {
+		rows = append(rows, row{I: i, Alive: pidAlive(filepath.Join(root, fmt.Sprintf("b%d.pid", i))), Leader: i == leader})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"brokers":    rows,
+		"controller": pidAlive(filepath.Join(root, "c.pid")),
+		"leader":     leader,
+		"epoch":      epoch,
+	})
+}
+
+// handleBroker crashes or restarts any broker through cluster.sh.
+func (d *dash) handleBroker(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if d.scripts == "" {
+			http.Error(w, "dashboard started without -scripts", http.StatusNotImplemented)
+			return
+		}
+		i, err := strconv.Atoi(req.PathValue("i"))
+		if err != nil || i < 0 || i >= d.brokers {
+			http.Error(w, "bad broker index", http.StatusBadRequest)
+			return
+		}
+		cmd := exec.Command(filepath.Join(d.scripts, "cluster.sh"), action, strconv.Itoa(i))
+		cmd.Env = append(os.Environ(), "TIMBER_ROOT="+rootDir())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			http.Error(w, fmt.Sprintf("%s: %s", err, string(out)), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	}
+}
+
+// handleLogs tails one process's output file: b<i>, c (the controller) or
+// a shop role name.
+func (d *dash) handleLogs(w http.ResponseWriter, req *http.Request) {
+	target := req.URL.Query().Get("target")
+	path := ""
+	if strings.HasPrefix(target, "b") {
+		if i, err := strconv.Atoi(target[1:]); err == nil && i >= 0 && i < d.brokers {
+			path = filepath.Join(rootDir(), fmt.Sprintf("b%d.out", i))
+		}
+	} else if target == "c" {
+		path = filepath.Join(rootDir(), "c.out")
+	} else if target == "checkout" || target == "payment" || target == "shipping" || target == "email" || target == "dashboard" {
+		path = filepath.Join(rootDir(), target+".out")
+	}
+	if path == "" {
+		http.Error(w, "unknown target", http.StatusNotFound)
+		return
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		b = []byte("(no output yet)\n")
+	}
+	const tail = 12 << 10
+	if len(b) > tail {
+		b = b[len(b)-tail:]
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Write(b)
+}
+
+// handleRulesGet returns the fault rules file the brokers and controller
+// reread every 100 ms.
+func (d *dash) handleRulesGet(w http.ResponseWriter, req *http.Request) {
+	b, err := os.ReadFile(filepath.Join(rootDir(), "rules.json"))
+	if err != nil {
+		b = []byte("{}")
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(b)
+}
+
+// handleRulesPut replaces the fault rules file after checking it parses
+// as rules; the brokers pick it up on their next reread.
+func (d *dash) handleRulesPut(w http.ResponseWriter, req *http.Request) {
+	var rules map[string]faultnet.RuleJSON
+	if err := json.NewDecoder(req.Body).Decode(&rules); err != nil {
+		http.Error(w, "want a JSON object of link rules: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	b, err := json.MarshalIndent(rules, "", "  ")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if err := os.WriteFile(filepath.Join(rootDir(), "rules.json"), b, 0o644); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+}
+
+// handleTopic replays one topic from #0: every record with its number,
+// global position, publisher and payload. It is per-topic viewing over
+// the log itself, epoch records included.
+func (d *dash) handleTopic(w http.ResponseWriter, req *http.Request) {
+	name := req.URL.Query().Get("name")
+	switch name {
+	case "orders", "payments", "shipments":
+	default:
+		http.Error(w, "unknown topic", http.StatusNotFound)
+		return
+	}
+	c := open("topic", d.addrs)
+	defer c.Close()
+	r := c.NewReader(map[string]uint64{name: 0})
+	defer r.Close()
+	type rec struct {
+		Num         uint64 `json:"num"`
+		GlobalPos   uint64 `json:"globalPos"`
+		PublisherID string `json:"publisherID"`
+		Seq         uint64 `json:"seq"`
+		Data        string `json:"data"`
+	}
+	var out []rec
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && req.Context().Err() == nil && len(out) < 500 {
+		rctx, cancel := context.WithTimeout(req.Context(), time.Second)
+		recs, err := r.Next(rctx)
+		cancel()
+		if err != nil {
+			break
+		}
+		for _, tr := range recs {
+			if tr.Topic != name {
+				continue
+			}
+			data := string(tr.Data)
+			if len(data) > 200 {
+				data = data[:200] + "…"
+			}
+			out = append(out, rec{Num: tr.TopicNum, GlobalPos: tr.GlobalPos,
+				PublisherID: tr.PublisherID, Seq: tr.Seq, Data: data})
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"name": name, "records": out})
+}
+
+// handleLeader crashes or restarts a broker through cluster.sh. The crash
+// targets whoever the controller currently names: with take-over live,
+// killing that broker hands the role to another one and publishes resume
+// on their own. The restart brings the crashed broker back as a follower.
+func (d *dash) handleLeader(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if d.scripts == "" {
+			http.Error(w, "dashboard started without -scripts", http.StatusNotImplemented)
+			return
+		}
+		root := os.Getenv("TIMBER_ROOT")
+		if root == "" {
+			root = "/tmp/timber"
+		}
+		idx := d.killedIdx
+		if action == "kill" {
+			_, idx = controllerState()
+			if idx < 0 {
+				http.Error(w, "the controller has not named a leader yet", http.StatusConflict)
+				return
+			}
+			d.killedIdx = idx
+		}
+		cmd := exec.Command(filepath.Join(d.scripts, "cluster.sh"), action, strconv.Itoa(idx))
+		cmd.Env = append(os.Environ(), "TIMBER_ROOT="+root)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			http.Error(w, fmt.Sprintf("%s: %s", err, string(out)), http.StatusInternalServerError)
+			return
+		}
+		d.mu.Lock()
+		d.leaderDown = action == "kill"
+		d.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	}
+}
+
 // handlePayment crashes or restarts the payment service: the crash
 // SIGKILLs the pid demo.sh recorded, the restart relaunches the role on
 // the same brokers and state dir and records its pid again.
@@ -802,33 +1047,6 @@ func (d *dash) handlePayment(action string) http.HandlerFunc {
 		}
 		d.mu.Lock()
 		d.paymentDown = action == "kill"
-		d.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
-	}
-}
-
-// handleLeader crashes or restarts broker 0 through cluster.sh, so the
-// demo's crash beat is a button instead of a second terminal.
-func (d *dash) handleLeader(action string) http.HandlerFunc {
-	return func(w http.ResponseWriter, req *http.Request) {
-		if d.scripts == "" {
-			http.Error(w, "dashboard started without -scripts", http.StatusNotImplemented)
-			return
-		}
-		root := os.Getenv("TIMBER_ROOT")
-		if root == "" {
-			root = "/tmp/timber"
-		}
-		cmd := exec.Command(filepath.Join(d.scripts, "cluster.sh"), action, "0")
-		cmd.Env = append(os.Environ(), "TIMBER_ROOT="+root)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			http.Error(w, fmt.Sprintf("%s: %s", err, string(out)), http.StatusInternalServerError)
-			return
-		}
-		d.mu.Lock()
-		d.leaderDown = action == "kill"
 		d.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
