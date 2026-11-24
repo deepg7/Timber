@@ -376,7 +376,7 @@ export default function App() {
               <i className={`dot ${key}`} aria-hidden="true" />
               {label}
             </h2>
-            <p className="count">{stats[key].toLocaleString()}</p>
+            <p className="count">{(key === "orders" ? stats.uniqueOrders : stats[key]).toLocaleString()}</p>
           </article>
         ))}
       </section>
@@ -384,6 +384,14 @@ export default function App() {
       <p className="readers">
         log read through {stats.asOf || "…"} · revenue{" "}
         <strong>{money(stats.revenueCents)}</strong>
+        {stats.orders > stats.uniqueOrders && (
+          <>
+            {" "}· {stats.orders} records stored —{" "}
+            {stats.orders - stats.uniqueOrders} retry cop
+            {stats.orders - stats.uniqueOrders === 1 ? "y" : "ies"} charged
+            once
+          </>
+        )}
       </p>
 
       <section className={balanced ? "check ok" : "check"} role="status">
