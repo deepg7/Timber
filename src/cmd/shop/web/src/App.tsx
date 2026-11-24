@@ -22,6 +22,9 @@ interface Stats {
   brokers: number;
   leaderDown: boolean;
   paymentDown: boolean;
+  checkoutDown: boolean;
+  uniqueOrders: number;
+  rate: number;
   lastOrderAt: number;
   asOf: string;
 }
@@ -39,7 +42,9 @@ interface Ledger {
   incomplete?: boolean;
   rows: LedgerRow[];
   totals: {
+    asOf: string;
     orders: number;
+    uniqueOrders: number;
     charges: number;
     uniqueCharges: number;
     duplicates: number;
@@ -48,23 +53,12 @@ interface Ledger {
   };
 }
 
-interface Replay {
-  paymentsSeen: number;
-  uniqueOrders: number;
-  revenueCents: number;
-}
-
 const STAGES: { key: ShopEvent["stage"]; label: string }[] = [
   { key: "orders", label: "Orders" },
   { key: "payments", label: "Payments" },
   { key: "shipments", label: "Shipments" },
 ];
 
-const ITEMS = [
-  { item: "latte", amountCents: 450 },
-  { item: "espresso", amountCents: 300 },
-  { item: "croissant", amountCents: 380 },
-];
 
 const money = (cents: number) => `$${(cents / 100).toFixed(2)}`;
 
@@ -79,6 +73,9 @@ const BLANK: Stats = {
   brokers: 3,
   leaderDown: false,
   paymentDown: false,
+  checkoutDown: false,
+  uniqueOrders: 0,
+  rate: 1,
   lastOrderAt: 0,
   asOf: "",
 };
@@ -226,10 +223,9 @@ function ClusterPanel() {
 export default function App() {
   const [stats, setStats] = useState<Stats>(BLANK);
   const [feed, setFeed] = useState<ShopEvent[]>([]);
-  const [replay, setReplay] = useState<Replay | null>(null);
   const [live, setLive] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
+  const [slider, setSlider] = useState<number | null>(null);
   const [filter, setFilter] = useState<"all" | ShopEvent["stage"]>("all");
   const [view, setView] = useState<"live" | "analytics" | "cluster">("live");
   const [ledger, setLedger] = useState<Ledger | null>(null);
@@ -271,33 +267,27 @@ export default function App() {
     };
   }, []);
 
-  const placeOrder = async () => {
-    const pick = ITEMS[Math.floor(Math.random() * ITEMS.length)];
-    await fetch("/api/order", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(pick),
-    });
-  };
-
-  const runReplay = async () => {
-    setBusy(true);
-    try {
-      const r = await fetch("/api/replay");
-      setReplay(await r.json());
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const act = (base: "leader" | "payment", a: "kill" | "restart") =>
+  const act = (base: "leader" | "payment" | "checkout", a: "kill" | "restart") =>
     fetch(`/api/${base}/${a}`, { method: "POST" }).then(loadStats).catch(() => {});
 
-  const stall = stats.orders > 0 && now - stats.lastOrderAt > 3000;
+  const applyRate = () => {
+    if (slider == null) return;
+    fetch("/api/rate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ rate: slider }),
+    }).then(loadStats).catch(() => {});
+  };
+
+  const shownRate = slider ?? stats.rate;
+  const stall =
+    !stats.checkoutDown && stats.orders > 0 && now - stats.lastOrderAt > 3000;
+  const draining =
+    stats.checkoutDown && stats.uniqueOrders > stats.uniqueCharges;
   const balanced =
-    stats.orders > 0 &&
-    stats.orders === stats.uniqueCharges &&
-    stats.orders === stats.shipments;
+    stats.uniqueOrders > 0 &&
+    stats.uniqueOrders === stats.uniqueCharges &&
+    stats.uniqueOrders === stats.shipments;
 
   return (
     <main className="viz">
@@ -333,9 +323,19 @@ export default function App() {
         <>
       {stall && (
         <section className="stall" role="alert">
-          ⚠ No new orders for 3s — publishes are stalled (the leader is
-          down?). Acked records stay in the log; orders resume when it
-          recovers.
+          ⚠ No new orders for 3s — publishes are stalled. Acked records
+          stay in the log; orders resume when it recovers. If you
+          partitioned or crashed brokers, heal and restart them under
+          Cluster.
+        </section>
+      )}
+
+      {draining && (
+        <section className="check" role="status">
+          draining — {stats.uniqueOrders - stats.uniqueCharges} order
+          {stats.orders - stats.uniqueCharges === 1 ? "" : "s"} still in
+          flight. If it stalls, the cluster is partitioned: heal under
+          Cluster.
         </section>
       )}
 
@@ -346,63 +346,49 @@ export default function App() {
               <i className={`dot ${key}`} aria-hidden="true" />
               {label}
             </h2>
-            <p className="count">{stats[key].toLocaleString()}</p>
+            <p className="count">{(key === "orders" ? stats.uniqueOrders : stats[key]).toLocaleString()}</p>
           </article>
         ))}
       </section>
 
-      <p className="readers">
-        log read through {stats.asOf || "…"} · revenue{" "}
-        <strong>{money(stats.revenueCents)}</strong>
-      </p>
 
       <section className={balanced ? "check ok" : "check"} role="status">
         {stats.orders === 0
           ? "waiting for the first order…"
           : balanced
-            ? `✓ every order charged and shipped exactly once (${stats.orders})`
-            : `in flight: ${stats.orders - stats.uniqueCharges} uncharged, ${
-                stats.orders - stats.shipments
+            ? `✓ every order charged and shipped exactly once (${stats.uniqueOrders})`
+            : `in flight: ${stats.uniqueOrders - stats.uniqueCharges} uncharged, ${
+                stats.uniqueOrders - stats.shipments
               } unshipped`}
       </section>
 
       <section className="controls">
-        <button onClick={placeOrder} disabled={stall}>
-          Place order
-        </button>
-        <button onClick={runReplay} disabled={busy}>
-          {busy ? "Replaying…" : "Replay payments"}
-        </button>
-        <button className="danger" onClick={() => act("leader", "kill")} disabled={stats.leaderDown}>
-          {stats.leaderDown ? "Leader is down" : "Crash the leader (failover!)"}
-        </button>
-        <button onClick={() => act("leader", "restart")} disabled={!stats.leaderDown}>
-          Restart broker
-        </button>
         <button className="danger" onClick={() => act("payment", "kill")} disabled={stats.paymentDown}>
           {stats.paymentDown ? "Payment is down" : "Crash payment"}
         </button>
         <button onClick={() => act("payment", "restart")} disabled={!stats.paymentDown}>
           Restart payment
         </button>
+        <button onClick={() => act("checkout", "kill")} disabled={stats.checkoutDown}>
+          {stats.checkoutDown ? "Stream stopped — draining" : "Stop stream & drain"}
+        </button>
+        <button onClick={() => act("checkout", "restart")} disabled={!stats.checkoutDown}>
+          Start stream
+        </button>
+        <label className="rate">
+          stream {shownRate} orders/s
+          <input
+            type="range"
+            min="0.5"
+            max="10"
+            step="0.5"
+            value={shownRate}
+            onChange={(e) => setSlider(Number(e.target.value))}
+            onMouseUp={applyRate}
+            onTouchEnd={applyRate}
+          />
+        </label>
       </section>
-
-      {replay && (
-        <section className="replay" role="status">
-          {replay.paymentsSeen > replay.uniqueOrders && (
-            <p className="chip">
-              ⚠ {replay.paymentsSeen - replay.uniqueOrders} duplicate charge
-              {replay.paymentsSeen - replay.uniqueOrders === 1 ? "" : "s"} removed
-            </p>
-          )}
-          <p>
-            Replayed <strong>payments #0 → #{replay.paymentsSeen - 1}</strong>{" "}
-            from the log: <strong>{replay.paymentsSeen}</strong> stored ·{" "}
-            <strong>{replay.uniqueOrders}</strong> unique orders · revenue{" "}
-            <strong>{money(replay.revenueCents)}</strong>
-          </p>
-        </section>
-      )}
 
       <section className="feed" aria-label="Live events">
         <div className="filters">
@@ -447,6 +433,7 @@ export default function App() {
             </article>
             {[
               ["Orders", ledger?.totals.orders],
+              ["Unique orders", ledger?.totals.uniqueOrders],
               ["Charges", ledger?.totals.charges],
               ["Duplicates", ledger?.totals.duplicates],
               ["Shipments", ledger?.totals.shipments],
@@ -464,6 +451,21 @@ export default function App() {
               Refresh once the cluster is back.
             </p>
           )}
+          <p className="readers">
+            log read through {ledger?.totals.asOf || "…"} · revenue{" "}
+            <strong>{money(ledger?.totals.revenueCents ?? 0)}</strong>
+            {(ledger?.totals.orders ?? 0) > (ledger?.totals.uniqueOrders ?? 0) && (
+              <>
+                {" "}· {ledger?.totals.orders} records stored —{" "}
+                {(ledger?.totals.orders ?? 0) - (ledger?.totals.uniqueOrders ?? 0)}{" "}
+                retry cop
+                {(ledger?.totals.orders ?? 0) - (ledger?.totals.uniqueOrders ?? 0) === 1
+                  ? "y"
+                  : "ies"}{" "}
+                charged once
+              </>
+            )}
+          </p>
           <div className="controls">
             <button onClick={loadLedger} disabled={ledgerBusy}>
               {ledgerBusy ? "Replaying the log…" : "Refresh from the log"}
