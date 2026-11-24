@@ -726,6 +726,8 @@ func (d *dash) handleLedger(addrs []string) http.HandlerFunc {
 			"rows":       out,
 			"incomplete": incomplete,
 			"totals": map[string]any{
+				"asOf": fmt.Sprintf("orders#%d payments#%d shipments#%d",
+					nonNeg(int64(len(ordered)-1)), nonNeg(int64(len(paid)-1)), nonNeg(int64(len(shipped)-1))),
 				"orders":        len(ordered),
 				"uniqueOrders":  len(rows),
 				"charges":       len(paid),
@@ -987,6 +989,15 @@ func (d *dash) handleTopic(w http.ResponseWriter, req *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"name": name, "records": out})
+}
+
+// nonNeg clamps a topic's last number for the ledger's as-of line; an
+// empty topic reads as 0.
+func nonNeg(n int64) int64 {
+	if n < 0 {
+		return 0
+	}
+	return n
 }
 
 // handleLeader crashes or restarts a broker through cluster.sh. The crash

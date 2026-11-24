@@ -42,6 +42,7 @@ interface Ledger {
   incomplete?: boolean;
   rows: LedgerRow[];
   totals: {
+    asOf: string;
     orders: number;
     uniqueOrders: number;
     charges: number;
@@ -350,18 +351,6 @@ export default function App() {
         ))}
       </section>
 
-      <p className="readers">
-        log read through {stats.asOf || "…"} · revenue{" "}
-        <strong>{money(stats.revenueCents)}</strong>
-        {stats.orders > stats.uniqueOrders && (
-          <>
-            {" "}· {stats.orders} records stored —{" "}
-            {stats.orders - stats.uniqueOrders} retry cop
-            {stats.orders - stats.uniqueOrders === 1 ? "y" : "ies"} charged
-            once
-          </>
-        )}
-      </p>
 
       <section className={balanced ? "check ok" : "check"} role="status">
         {stats.orders === 0
@@ -462,6 +451,21 @@ export default function App() {
               Refresh once the cluster is back.
             </p>
           )}
+          <p className="readers">
+            log read through {ledger?.totals.asOf || "…"} · revenue{" "}
+            <strong>{money(ledger?.totals.revenueCents ?? 0)}</strong>
+            {(ledger?.totals.orders ?? 0) > (ledger?.totals.uniqueOrders ?? 0) && (
+              <>
+                {" "}· {ledger?.totals.orders} records stored —{" "}
+                {(ledger?.totals.orders ?? 0) - (ledger?.totals.uniqueOrders ?? 0)}{" "}
+                retry cop
+                {(ledger?.totals.orders ?? 0) - (ledger?.totals.uniqueOrders ?? 0) === 1
+                  ? "y"
+                  : "ies"}{" "}
+                charged once
+              </>
+            )}
+          </p>
           <div className="controls">
             <button onClick={loadLedger} disabled={ledgerBusy}>
               {ledgerBusy ? "Replaying the log…" : "Refresh from the log"}
