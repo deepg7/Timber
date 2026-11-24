@@ -6,8 +6,8 @@
 // process a data dir and a shared fault-rules file inside a run dir,
 // starts each broker, waits until each accepts connections, starts the
 // controller, and waits until the leader it names is serving. Kill,
-// Restart, Freeze, Thaw, TearTail, SetLink
-// and Heal inject the faults; the first four also take the controller.
+// Restart, Freeze, Thaw, TearTail, SetRule, SetLink and Heal inject the
+// faults; the first four also take the controller.
 // FinalLogs heals everything, waits for the logs to agree, stops the
 // cluster and returns the logs. While a workload runs, every fault and
 // every heal is recorded in its history.
@@ -305,18 +305,26 @@ func (h *Harness) waitDial(i int, addr string, within time.Duration) {
 // newClient returns a client for the cluster, closed when the test ends.
 // Each attempt waits up to 2 s (or h.requestTimeout) for its publish to
 // commit before the client sends it again: a publish sent again can be
-// stored twice, and some tests count records exactly. onResend, if not
-// nil, becomes the client's OnResend.
-func (h *Harness) newClient(onResend func(seq uint64)) *client.Client {
+// stored twice, and some tests count records exactly. A client with a
+// name sends through the fault rules for the links <name>->b<i>, and
+// brokers reply through b<i>-><name>; an empty name means no faults.
+// onResend, if not nil, becomes the client's OnResend.
+func (h *Harness) newClient(name string, onResend func(seq uint64)) *client.Client {
 	h.t.Helper()
 	timeout := h.requestTimeout
 	if timeout == 0 {
 		timeout = 2 * time.Second
 	}
+	var faults *faultnet.Net
+	if name != "" {
+		faults = faultnet.New(name, filepath.Join(h.dir, "rules.json"), h.seed+int64(crc32.ChecksumIEEE([]byte(name))))
+		h.t.Cleanup(faults.Close) // after the client closes: cleanups run last first
+	}
 	c, err := client.New(h.peers, client.Options{
 		RequestTimeout: timeout,
 		PollTimeout:    pollTimeout,
 		Deadline:       5 * time.Second,
+		Faults:         faults,
 		OnResend:       onResend,
 	})
 	if err != nil {
@@ -404,14 +412,22 @@ func (h *Harness) TearTail(i int) {
 	h.t.Logf("TearTail(b%d): appended %d of %d bytes", i, k, len(frame))
 }
 
-// SetLink applies rule to the link b<from> -> b<to>. Brokers reread the
-// rules file, so it takes effect within about 100 ms.
+// SetRule applies rule to each link, named by its sender and receiver:
+// "b0->b1", "c->b0", "b0->c", "pub-0->b1" or "b1->pub-0". Every process
+// rereads the rules file, so it takes effect within about 100 ms.
+func (h *Harness) SetRule(rule faultnet.RuleJSON, links ...string) {
+	h.t.Helper()
+	for _, link := range links {
+		h.fault("link", link, false, false)
+		h.rules[link] = rule
+	}
+	h.writeRules()
+}
+
+// SetLink applies rule to the link b<from> -> b<to>.
 func (h *Harness) SetLink(from, to int, rule faultnet.RuleJSON) {
 	h.t.Helper()
-	link := fmt.Sprintf("b%d->b%d", from, to)
-	h.fault("link", link, false, false)
-	h.rules[link] = rule
-	h.writeRules()
+	h.SetRule(rule, fmt.Sprintf("b%d->b%d", from, to))
 }
 
 // Heal clears every fault rule.

@@ -70,7 +70,6 @@ func TestMinorityCut(t *testing.T) {
 // messages, but the two are almost never stalled together.
 func TestMessyLinks(t *testing.T) {
 	testFault(t, 700, func(h *Harness) (time.Duration, func()) {
-		messy := faultnet.RuleJSON{Drop: 0.02, Delay: "2ms", Jitter: "10ms", Dup: 0.1}
 		for f := 1; f < h.n; f++ {
 			h.SetLink(0, f, messy)
 			h.SetLink(f, 0, messy)
