@@ -171,17 +171,17 @@ func Start(t *testing.T, n int, seed int64) *Harness {
 		h.waitDial(i, addr, 5*time.Second)
 	}
 	h.start(Controller, rulesPath)
-	if l := h.waitServing(10 * time.Second); l != 0 {
+	if l := h.waitEpochStart(h.n/2+1, 10*time.Second); l != 0 {
 		t.Fatalf("the controller named b%d to lead a new cluster, want b0", l)
 	}
 	return h
 }
 
-// waitServing waits until the controller has named a leader and that
-// leader's epoch-start record is on a majority of logs, which is when it
-// starts acknowledging publishes and serving reads, and returns the
-// leader.
-func (h *Harness) waitServing(within time.Duration) int {
+// waitEpochStart waits until the controller has named a leader and that
+// leader's epoch-start record is on at least need logs, and returns the
+// leader. With need 1 the leader has just taken over. With need a
+// majority it is serving: it acknowledges publishes and answers reads.
+func (h *Harness) waitEpochStart(need int, within time.Duration) int {
 	h.t.Helper()
 	deadline := time.Now().Add(within)
 	for {
@@ -199,12 +199,12 @@ func (h *Harness) waitServing(within time.Duration) int {
 					holders++
 				}
 			}
-			if holders > h.n/2 {
+			if holders >= need {
 				return leader
 			}
 		}
 		if time.Now().After(deadline) {
-			h.t.Fatalf("no leader was serving within %v (controller state: epoch %d, leader %d)", within, epoch, leader)
+			h.t.Fatalf("no leader's epoch-start record was on %d logs within %v (controller state: epoch %d, leader %d)", need, within, epoch, leader)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
