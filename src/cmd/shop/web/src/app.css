@@ -159,6 +159,33 @@ button + button {
   border: 1px solid var(--line);
 }
 
+button.danger {
+  background: var(--payments);
+}
+
+.filters {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.filter {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--text-2);
+  padding: 2px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 999px;
+}
+
+.filter.on {
+  background: var(--card);
+  color: var(--text);
+  border-color: var(--text-2);
+}
+
 button:disabled {
   opacity: 0.6;
   cursor: default;
@@ -205,12 +232,18 @@ button:disabled {
 
 .row {
   display: grid;
-  grid-template-columns: 110px 70px 1fr 70px 90px;
+  grid-template-columns: 96px 108px minmax(0, 1fr) 64px 72px;
   gap: 10px;
-  align-items: center;
-  padding: 8px 14px;
+  align-items: baseline;
+  padding: 5px 14px;
   border-bottom: 1px solid var(--line);
-  font-size: 14px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.row > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .row:last-child {
@@ -224,9 +257,11 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+.row .id {
+  font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace;
+}
+
 .row .what {
-  display: flex;
-  flex-direction: column;
   min-width: 0;
 }
 
@@ -235,6 +270,11 @@ button:disabled {
   font-size: 12px;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
+  font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+.row .chip {
+  padding: 1px 8px;
 }
 
 .row .amount,
@@ -254,11 +294,86 @@ button:disabled {
   }
 
   .row {
-    grid-template-columns: 100px 1fr 70px;
+    grid-template-columns: 88px 1fr 64px;
   }
 
+  .row .id,
   .row .what em,
   .row time {
     display: none;
+  }
+}
+
+.views {
+  display: flex;
+  gap: 4px;
+  margin: 14px 0 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.view {
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  color: var(--text-2);
+  padding: 6px 12px;
+  font-weight: 600;
+}
+
+.view.on {
+  color: var(--text);
+  border-bottom-color: var(--orders);
+}
+
+.ltiles {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.ltable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.ltable th {
+  text-align: left;
+  color: var(--text-2);
+  font-size: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.ltable td {
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.ltable tr:last-child td {
+  border-bottom: 0;
+}
+
+.ltable .num,
+.ltable th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ltable .mono {
+  font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace;
+  color: var(--text-2);
+}
+
+@media (max-width: 720px) {
+  .ltiles {
+    grid-template-columns: repeat(2, 1fr);
   }
 }

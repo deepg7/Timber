@@ -19,8 +19,32 @@ interface Stats {
   revenueCents: number;
   leader: number;
   brokers: number;
+  leaderDown: boolean;
+  paymentDown: boolean;
   lastOrderAt: number;
   asOf: string;
+}
+
+interface LedgerRow {
+  orderId: string;
+  item: string;
+  amountCents: number;
+  ordered: boolean;
+  paid: boolean;
+  shipped: boolean;
+}
+
+interface Ledger {
+  incomplete?: boolean;
+  rows: LedgerRow[];
+  totals: {
+    orders: number;
+    charges: number;
+    uniqueCharges: number;
+    duplicates: number;
+    shipments: number;
+    revenueCents: number;
+  };
 }
 
 interface Replay {
@@ -51,6 +75,8 @@ const BLANK: Stats = {
   revenueCents: 0,
   leader: 0,
   brokers: 3,
+  leaderDown: false,
+  paymentDown: false,
   lastOrderAt: 0,
   asOf: "",
 };
@@ -62,6 +88,24 @@ export default function App() {
   const [live, setLive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
+  const [filter, setFilter] = useState<"all" | ShopEvent["stage"]>("all");
+  const [view, setView] = useState<"live" | "analytics">("live");
+  const [ledger, setLedger] = useState<Ledger | null>(null);
+  const [ledgerBusy, setLedgerBusy] = useState(false);
+
+  const loadLedger = () => {
+    setLedgerBusy(true);
+    fetch("/api/ledger")
+      .then((r) => r.json())
+      .then(setLedger)
+      .catch(() => {})
+      .finally(() => setLedgerBusy(false));
+  };
+
+  const openView = (v: "live" | "analytics") => {
+    setView(v);
+    if (v === "analytics") loadLedger();
+  };
 
   const loadStats = () =>
     fetch("/api/stats").then((r) => r.json()).then(setStats).catch(() => {});
@@ -76,7 +120,7 @@ export default function App() {
     es.onmessage = (m) => {
       const ev: ShopEvent = JSON.parse(m.data);
       setLive(true);
-      setFeed((f) => [ev, ...f].slice(0, 30));
+      setFeed((f) => [ev, ...f].slice(0, 40));
     };
     return () => {
       clearInterval(poll);
@@ -104,6 +148,9 @@ export default function App() {
     }
   };
 
+  const act = (base: "leader" | "payment", a: "kill" | "restart") =>
+    fetch(`/api/${base}/${a}`, { method: "POST" }).then(loadStats).catch(() => {});
+
   const stall = stats.orders > 0 && now - stats.lastOrderAt > 3000;
   const balanced =
     stats.orders > 0 &&
@@ -125,6 +172,17 @@ export default function App() {
         </span>
       </header>
 
+      <nav className="views">
+        <button className={view === "live" ? "view on" : "view"} onClick={() => openView("live")}>
+          Live
+        </button>
+        <button className={view === "analytics" ? "view on" : "view"} onClick={() => openView("analytics")}>
+          Analytics
+        </button>
+      </nav>
+
+      {view === "live" && (
+        <>
       {stall && (
         <section className="stall" role="alert">
           ⚠ No new orders for 3s — publishes are stalled (the leader is
@@ -167,9 +225,18 @@ export default function App() {
         <button onClick={runReplay} disabled={busy}>
           {busy ? "Replaying…" : "Replay payments"}
         </button>
-        <p className="hint">
-          Crash the leader: ./cluster.sh kill 0, then ./cluster.sh restart 0
-        </p>
+        <button className="danger" onClick={() => act("leader", "kill")} disabled={stats.leaderDown}>
+          {stats.leaderDown ? "Leader is down" : "Crash the leader"}
+        </button>
+        <button onClick={() => act("leader", "restart")} disabled={!stats.leaderDown}>
+          Restart leader
+        </button>
+        <button className="danger" onClick={() => act("payment", "kill")} disabled={stats.paymentDown}>
+          {stats.paymentDown ? "Payment is down" : "Crash payment"}
+        </button>
+        <button onClick={() => act("payment", "restart")} disabled={!stats.paymentDown}>
+          Restart payment
+        </button>
       </section>
 
       {replay && (
@@ -190,8 +257,19 @@ export default function App() {
       )}
 
       <section className="feed" aria-label="Live events">
-        {feed.length === 0 && <p className="empty">No events yet — place an order.</p>}
-        {feed.map((ev, i) => (
+        <div className="filters">
+          {(["all", "orders", "payments", "shipments"] as const).map((f) => (
+            <button key={f} className={filter === f ? "filter on" : "filter"} onClick={() => setFilter(f)}>
+              {f}
+            </button>
+          ))}
+        </div>
+        {feed.filter((ev) => filter === "all" || ev.stage === filter).length === 0 && (
+          <p className="empty">No events yet — place an order.</p>
+        )}
+        {feed
+          .filter((ev) => filter === "all" || ev.stage === filter)
+          .map((ev, i) => (
           <div key={`${ev.at}-${ev.orderId}-${i}`} className="row">
             <span className={`chip ${ev.stage}`}>
               <i className={`dot ${ev.stage}`} aria-hidden="true" />
@@ -199,17 +277,81 @@ export default function App() {
             </span>
             <span className="id">{ev.orderId}</span>
             <span className="what">
-              {ev.item}
-              <em>
-                {ev.topic}#{ev.topicNum.toLocaleString()} · global{" "}
-                {ev.globalPos.toLocaleString()}
-              </em>
+              {ev.item} <em>· {ev.topic}#{ev.topicNum} · global {ev.globalPos}</em>
             </span>
             <span className="amount">{money(ev.amountCents)}</span>
-            <time>{new Date(ev.at).toLocaleTimeString()}</time>
-          </div>
-        ))}
+              <time>{new Date(ev.at).toLocaleTimeString()}</time>
+            </div>
+          ))}
       </section>
+      </>
+
+      )}
+
+      {view === "analytics" && (
+        <section className="ledger">
+          <div className="ltiles">
+            <article className="tile">
+              <h2>Revenue</h2>
+              <p className="count">{money(ledger?.totals.revenueCents ?? 0)}</p>
+            </article>
+            {[
+              ["Orders", ledger?.totals.orders],
+              ["Charges", ledger?.totals.charges],
+              ["Duplicates", ledger?.totals.duplicates],
+              ["Shipments", ledger?.totals.shipments],
+            ].map(([label, n]) => (
+              <article key={label as string} className="tile">
+                <h2>{label}</h2>
+                <p className="count">{(n ?? 0).toLocaleString()}</p>
+              </article>
+            ))}
+          </div>
+
+          {ledger?.incomplete && (
+            <p className="stall" role="alert">
+              ⚠ This snapshot caught the leader down — orders were unread.
+              Refresh once the cluster is back.
+            </p>
+          )}
+          <div className="controls">
+            <button onClick={loadLedger} disabled={ledgerBusy}>
+              {ledgerBusy ? "Replaying the log…" : "Refresh from the log"}
+            </button>
+            <p className="hint">Replayed orders, payments and shipments from #0.</p>
+          </div>
+
+          <table className="ltable">
+            <thead>
+              <tr>
+                <th>Order</th>
+                <th>Item</th>
+                <th className="num">Amount</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(ledger?.rows ?? []).map((r) => (
+                <tr key={r.orderId}>
+                  <td className="mono">{r.orderId}</td>
+                  <td>{r.item}</td>
+                  <td className="num">{money(r.amountCents)}</td>
+                  <td>
+                    {[["ordered", r.ordered], ["paid", r.paid], ["shipped", r.shipped]]
+                      .filter(([, on]) => on)
+                      .map(([stage]) => (
+                        <span key={stage as string} className={`chip ${stage}`}>
+                          <i className={`dot ${stage}`} aria-hidden="true" />
+                          {stage}
+                        </span>
+                      ))}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
     </main>
   );
 }
