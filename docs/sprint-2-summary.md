@@ -144,12 +144,16 @@ To run the replication benchmark and the publisher sweep, run `scripts/bench.sh 
 
 *What is its status? Which features of your component will it show, and how will it show fault tolerance during your presentation? It is fine if this has not started at Sprint 1.*
 
+The demo is the online shop from the proposal. Checkout, payment, shipping, email and analytics run as separate processes that talk only through Timber topics. Payment and shipping rebuild the orders they already handled from their own output topic, so an order delivered again after a crash is never charged or shipped twice. Analytics replays the payments from the start and rebuilds revenue with duplicate charges removed. `scripts/demo.sh` starts the cluster and the services, and a web dashboard drives the presentation. It shows orders flowing through each stage with the current leader and epoch, and has buttons to crash the leader, crash and restart the payment service, cut links, and stop the stream and drain. When the leader is crashed, orders pause and resume on the new leader. The final check passes only if every order was charged once and shipped once. To stop the demo you need to run `scripts/demo-stop.sh`.
+
 ## 6. Who did what
 
 *Summarize each partner's main contributions this sprint.*
 
 | **Partner** | **Main contributions this sprint** |
 |---|---|
+| Noor | Controller and leader replacement, take-over, request IDs and client and controller link faults, checker for the remaining properties, leader-change, partition and random-mix fault tests, failover benchmark |
+| Deep | Epochs and repair on the follower side, seeded fault schedules with the publisher and reader crash tests, slowed series and publisher sweep, online-shop demo and dashboard |
 
 ## 7. Goals for the next sprint
 
@@ -157,7 +161,20 @@ To run the replication benchmark and the publisher sweep, run `scripts/bench.sh 
 
 | **Goal** | **Owner** |
 |---|---|
+| Replay benchmark: 1 to 16 readers replaying 100,000 records from the start | Noor |
+| Recovery benchmark: restart and catch-up time against log size | Deep |
+| Every fault test swept over many seeds, and random-mix runs of several minutes | Noor |
+| Demo: crash and restart the controller from the dashboard | Deep |
+| Demo: partition any pair of brokers, or a broker from the controller, from the dashboard | Deep |
+| Demo: crash and restart the shipping service from the dashboard | Deep |
+| Demo: minor dashboard UI changes | Deep |
+| Demo rehearsal and preparation | Both |
+| Final report, presentation, and README | Both |
 
 ## 8. Risks and questions for course staff
 
 *What could stop you from meeting your goals? Is there anything you would like our feedback on?*
+
+We have no major concerns. The main risk is time, since the final sprint includes the Thanksgiving break.
+
+**NOTE:** There was 1 Pull request where we setup React for the Demo which is ~3000 line change but ~1700 of it was just package-lock.json so please excuse that PR for the size check!
