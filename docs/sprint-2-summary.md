@@ -1,12 +1,12 @@
-# P3 Sprint Summary Template
+# P3 Sprint 2 Summary
 
 Use this template for both sprint summaries. For each sprint, commit a single summary to your GitHub repo and mark all partners. Please keep your submission under two pages.
 
-| **Sprint** | [1 or 2] |
+| **Sprint** | 2 |
 |---|---|
-| **Partner 1** | [Name, Andrew ID] |
-| **Partner 2** | [Name, Andrew ID] |
-| **Commit summarized** | [Commit hash of the state this summary describes] |
+| **Partner 1** | Noor Buchi, nbuchi |
+| **Partner 2** | Deep Gandhi, deepg |
+| **Commit summarized** | `[commit hash after the final merge]` |
 
 ## 1. Sprint goals and status
 
@@ -14,8 +14,15 @@ Use this template for both sprint summaries. For each sprint, commit a single su
 
 | **Goal** | **Status** |
 |---|---|
+| Controller and leader replacement, with clients reaching the new leader | Done |
+| Checker for no vanishing records, real-time order, no invented records, resume without gaps, and both time limits | Done |
+| Repair of a rejoining broker's copy | Done |
+| Remaining failure scenarios, passing with 3 and 5 brokers | Done |
+| Replication benchmark with a slowed follower, publisher sweep, and failover benchmark | Done |
+| Demo started and able to show a crash with recovery | Done |
 
 *For any goal not done, say briefly why and what you will do about it.*
+N/A
 
 ## 2. Core component (Goal 1)
 
