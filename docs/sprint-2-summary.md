@@ -83,6 +83,63 @@ The tests also caught real bugs, such as the controller replacing a leader it ha
 
 *Which metrics do you measure, and which parameters do you vary (for example load, cluster size, or fault rate)? What is the status of your benchmark code? For Sprint 2, include preliminary results as a small table or graph. Also tell us how to run the benchmarks.*
 
+To run the replication benchmark and the publisher sweep, run `scripts/bench.sh [duration per run]`. Default run is 30s per variation. To run the failover benchmark, run `TIMBER_CRASHES=100 go test -run TestFailoverWindow -v -timeout 0 ./harness` from `src`.
+
+**New metrics this sprint:**
+
+- p50 and p99 delivery latency (ms), from a publish's acknowledgement until a waiting reader receives it
+- Failover window (ms), from a leader crash to the first acknowledgement after it, split into detection, appointment and first commit
+
+**New parameters this sprint:**
+
+- One follower's links slowed by 5 ms per message (the slowed series)
+- Number of publishers (1 to 16) at 3 brokers, 1 KB records and 100 records/s in total
+- Detection timeout (250 ms, 500 ms, 1 s, 2 s), with 100 leader crashes each
+
+**Replication on 3 brokers, base against slowed, 30 seconds per run:**
+
+| **Record size** | **rec/s base** | **rec/s slowed** | **p99 base (ms)** | **p99 slowed (ms)** |
+|---|---:|---:|---:|---:|
+| 100 B | 97.3 | 98.7 | 55.14 | 51.18 |
+| 1 KB | 95.5 | 96.9 | 53.71 | 52.33 |
+| 10 KB | 89.8 | 88.9 | 59.68 | 59.76 |
+
+- **Record size:** bytes of data in each record.
+- **rec/s:** records acknowledged per second, with 4 publishers sending as fast as they can.
+- **p99:** publish latency at the 99th percentile, from sending a publish to its acknowledgement.
+- **base / slowed:** in the base series every broker-to-broker message is delayed 0.5 ms. In the slowed series, the links between the leader and one follower are delayed 5 ms instead.
+
+**Publisher sweep, 30 seconds per run:**
+
+| **Publishers** | **rec/s** | **Publish p50 (ms)** | **Publish p99 (ms)** | **Delivery p99 (ms)** |
+|---:|---:|---:|---:|---:|
+| 1 | 49.2 | 20.28 | 24.46 | 0.32 |
+| 2 | 75.9 | 26.33 | 35.29 | 0.56 |
+| 4 | 95.8 | 41.80 | 54.04 | 0.96 |
+| 8 | 99.7 | 72.86 | 79.82 | 1.23 |
+| 16 | 99.2 | 131.84 | 152.42 | 1.83 |
+
+- **Publishers:** clients publishing at once, each with its own connection, sharing a target of 100 records/s.
+- **rec/s:** records acknowledged per second.
+- **Publish p50 / p99:** median and 99th-percentile time from sending a publish to its acknowledgement.
+- **Delivery p99:** 99th-percentile time from a publish's acknowledgement until a reader waiting on the topic receives the record.
+
+**Failover window over 100 crashes per setting (ms):**
+
+| **Detection timeout** | **Min** | **Median** | **Max** | **Detection** | **Appointment** | **First commit** |
+|---|---:|---:|---:|---:|---:|---:|
+| 250 ms | 513 | 738 | 1094 | 143 | 375 | 251 |
+| 500 ms | 871 | 1016 | 1354 | 378 | 380 | 260 |
+| 1 s | 1287 | 1488 | 1707 | 866 | 377 | 230 |
+| 2 s | 2289 | 2544 | 2770 | 1930 | 385 | 247 |
+
+- **Detection timeout:** how long the controller goes without hearing from the leader before replacing it.
+- **Min / Median / Max:** the failover window, from the leader crash to the first publish acknowledged after it.
+- **Detection:** from the crash until the controller starts a new epoch.
+- **Appointment:** from the new epoch until the controller saves the new leader.
+- **First commit:** from the appointment until a publish is acknowledged.
+- The last three columns are medians.
+
 ## 5. Demonstration application (Goal 3)
 
 *What is its status? Which features of your component will it show, and how will it show fault tolerance during your presentation? It is fine if this has not started at Sprint 1.*
