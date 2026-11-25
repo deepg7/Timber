@@ -6,7 +6,7 @@ Use this template for both sprint summaries. For each sprint, commit a single su
 |---|---|
 | **Partner 1** | Noor Buchi, nbuchi |
 | **Partner 2** | Deep Gandhi, deepg |
-| **Commit summarized** | `[commit hash after the final merge]` |
+| **Commit summarized** | `6982edeb8bd65a6a0e4b9e460132bc2d89d69998` |
 
 ## 1. Sprint goals and status
 
