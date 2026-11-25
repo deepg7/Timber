@@ -82,6 +82,10 @@ type Harness struct {
 	// a publish to commit before sending it again; 0 means 2 s.
 	requestTimeout time.Duration
 
+	// detect is the detection timeout the controller is started with
+	// after it is set; 0 means the controller's default.
+	detect time.Duration
+
 	// Workload client controls, set by startLoad and cleared on stop.
 	// cancel abandons one client like a crashed process; start relaunches
 	// it with a fresh client and publisher ID; gate, when not nil, pauses
@@ -249,6 +253,8 @@ func (h *Harness) start(i int, rulesPath string) {
 			"-id", fmt.Sprint(i),
 			"-poll-timeout", pollTimeout.String(),
 		}
+	} else if h.detect != 0 {
+		args = []string{"-detect", h.detect.String()}
 	}
 	cmd := exec.Command(filepath.Join(h.bin, bin), append(args,
 		"-peers", strings.Join(h.peers, ","),
