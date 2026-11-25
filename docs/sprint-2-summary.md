@@ -40,6 +40,45 @@ We kept the single controller from the proposal instead of elections among the b
 
 *In 1-2 paragraphs, explain the progress of your correctness testing. How have you begun to implement correctness tests, and how have you verified that your tests capture relevant aspects of your specification?*
 
+The harness now runs the controller as one more process that can be killed, restarted, paused and resumed like a broker, and fault rules can cut or degrade any link. Faults can follow a seeded schedule, and `scripts/scenarios.sh` reruns a test over many seeds.
+
+**The checker now covers every property.** Sprint 1 covered agreement, order without gaps and durability. Sprint 2 adds:
+
+- No vanishing records
+- Real-time order
+- No invented records, with duplicates allowed only from retries
+- Resume without gaps
+- Both time limits: delivery to a waiting reader, and recovery after a leader failure
+
+Each check has unit tests with recordings that break it.
+
+**New fault tests:**
+
+- Leader crash or freeze, and new leaders crashing during take-over
+- Controller crash or freeze: alone, with the leader, and while appointing a leader
+- Leader cut off from its followers, in each direction
+- Controller cut off from the leader, from every broker, or with the leader on the minority side
+- Client cut off from the leader, and lossy links everywhere
+- Publisher crash mid-publish, and reader crash before it saves its position
+- A seeded random mix of all of these
+
+**Each test:**
+
+- Runs with 3 and 5 brokers (the publisher and reader crashes with 3)
+- Checks the recording against every property
+- Requires identical logs at the end
+- Checks that its fault actually happened, such as a resend or a new leader
+
+**To verify the tests catch bugs, we broke the code on purpose.** Each of these made a test fail:
+
+- A client that ignores redirects
+- A resend with a new sequence number
+- A follower that skips the epoch check
+- A wrong commit index
+- A broker that handles a duplicated request twice
+
+The tests also caught real bugs, such as the controller replacing a leader it had just appointed.
+
 ## 4. Performance evaluation (Goal 2)
 
 *Which metrics do you measure, and which parameters do you vary (for example load, cluster size, or fault rate)? What is the status of your benchmark code? For Sprint 2, include preliminary results as a small table or graph. Also tell us how to run the benchmarks.*
