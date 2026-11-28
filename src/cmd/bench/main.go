@@ -2,7 +2,10 @@
 // Timber cluster. Each publisher has its own connection and publishes
 // fixed-size records to one topic, one at a time. With -delivery, a waiting
 // reader also measures how long an acknowledged record takes to reach it.
-// bench prints one CSV row per run; -header prints the column names.
+// -fill publishes a topic for the replay benchmark, and -replay has readers
+// replay it from the start while the publishers run. bench prints one CSV
+// row per run; -header prints the column names, those of -replay when it
+// is set.
 package main
 
 import (
@@ -36,24 +39,49 @@ func main() {
 	series := flag.String("series", "", "label for the CSV series column, e.g. base or slowed")
 	delivery := flag.Bool("delivery", false, "run a waiting reader and measure delivery latency")
 	printHeader := flag.Bool("header", false, "print the CSV header and exit")
+	fillN := flag.Int("fill", 0, "publish this many records to the replay topic, shared among the publishers, and exit")
+	replayN := flag.Int("replay", 0, "replay this many records of the replay topic from the start with -readers readers, while the publishers publish at -rate")
+	readers := flag.Int("readers", 1, "with -replay, readers replaying at once; 0 runs the publishers alone for -duration")
+	batch := flag.Int("batch", 0, "with -replay, the most records one read returns; 0 lets the broker choose")
 	flag.Parse()
 
 	if *printHeader {
-		fmt.Println(header)
+		if *replayN > 0 {
+			fmt.Println(replayHeader)
+		} else {
+			fmt.Println(header)
+		}
 		return
 	}
-	if *brokers == "" || *publishers < 1 || *size < 0 {
+	if *brokers == "" || *publishers < 1 || *size < 0 || *readers < 0 {
 		flag.Usage()
 		os.Exit(2)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	row, partial, err := run(ctx, strings.Split(*brokers, ","), *publishers, *size, *rate, *warmup, *duration, *series, *delivery)
-	if err != nil {
+	fail := func(err error) {
 		fmt.Fprintln(os.Stderr, "bench:", err)
 		stop()
 		os.Exit(1)
+	}
+	switch {
+	case *fillN > 0:
+		if err := fill(ctx, strings.Split(*brokers, ","), *publishers, *size, *fillN); err != nil {
+			fail(err)
+		}
+		return
+	case *replayN > 0:
+		row, err := replay(ctx, strings.Split(*brokers, ","), *readers, *replayN, *publishers, *size, *rate, *duration, *batch)
+		if err != nil {
+			fail(err)
+		}
+		fmt.Println(row)
+		return
+	}
+	row, partial, err := run(ctx, strings.Split(*brokers, ","), *publishers, *size, *rate, *warmup, *duration, *series, *delivery)
+	if err != nil {
+		fail(err)
 	}
 	if partial {
 		fmt.Fprintln(os.Stderr, "bench: interrupted; printed the partial row")

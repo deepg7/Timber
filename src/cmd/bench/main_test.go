@@ -141,3 +141,46 @@ func TestDelivery(t *testing.T) {
 		}
 	}
 }
+
+// TestReplay fills a topic on 3 brokers, replays it with 2 readers while a
+// publisher runs, then runs the publisher alone: each row must have every
+// column, the replay row a throughput, and the row without readers some
+// measured publishes.
+func TestReplay(t *testing.T) {
+	brokers := startBenchCluster(t, 3)
+	if err := fill(context.Background(), brokers, 4, 100, 200); err != nil {
+		t.Fatal(err)
+	}
+	cols := func(row string) []string {
+		t.Helper()
+		c := strings.Split(row, ",")
+		if want := len(strings.Split(replayHeader, ",")); len(c) != want {
+			t.Fatalf("row %q has %d columns, want %d", row, len(c), want)
+		}
+		return c
+	}
+
+	row, err := replay(context.Background(), brokers, 2, 200, 1, 100, 20, time.Second, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := cols(row)
+	if c[1] != "2" || c[2] != "200" {
+		t.Errorf("replay row %q: want 2 readers of 200 records", row)
+	}
+	if rps, err := strconv.ParseFloat(c[4], 64); err != nil || rps <= 0 {
+		t.Errorf("replay row %q: records_per_s %q", row, c[4])
+	}
+
+	row, err = replay(context.Background(), brokers, 0, 200, 1, 100, 20, time.Second, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = cols(row)
+	if c[2] != "0" || c[4] != "" {
+		t.Errorf("row without readers %q: want no records replayed", row)
+	}
+	if n, err := strconv.Atoi(c[9]); err != nil || n < 5 {
+		t.Errorf("row without readers %q: %s publishes in 1 s at 20/s", row, c[9])
+	}
+}
