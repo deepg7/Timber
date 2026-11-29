@@ -400,8 +400,8 @@ export default function App() {
         </div>
         <div className="row head">
           <span>stage</span>
-          <span className="id">order</span>
-          <span className="what">event</span>
+          <span className="id">order id</span>
+          <span className="what">event (local · global seq)</span>
           <span className="amount">amount</span>
           <span className="when">time</span>
         </div>
