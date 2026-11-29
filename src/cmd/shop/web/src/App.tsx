@@ -119,6 +119,9 @@ function ClusterPanel() {
   const brokerAct = (i: number, a: string) =>
     fetch(`/api/broker/${i}/${a}`, { method: "POST" }).catch(() => {});
 
+  const ctrlAct = (a: string) =>
+    fetch(`/api/controller/${a}`, { method: "POST" }).catch(() => {});
+
   const applyRules = async () => {
     const r = await fetch("/api/rules", {
       method: "PUT",
@@ -150,8 +153,14 @@ function ClusterPanel() {
             <i aria-hidden="true" />
             controller
           </span>
+          <button onClick={() => ctrlAct("kill")} disabled={!cluster?.controller}>crash</button>
+          <button onClick={() => ctrlAct("restart")} disabled={cluster?.controller}>restart</button>
         </span>
       </div>
+      <p className="hint">
+        crashing the controller is safe while the leader is up — a failed
+        leader is not replaced until the controller is back.
+      </p>
 
       <h3 className="sect">Link rules</h3>
       <p className="hint">
@@ -442,7 +451,7 @@ export default function App() {
               ["Order records", ledger?.totals.orders],
               ["Unique orders", ledger?.totals.uniqueOrders],
               ["Charge records", ledger?.totals.charges],
-              ["Retry copies", ledger?.totals.duplicates],
+              ["Retry copies not charged", ledger?.totals.duplicates],
               ["Shipments", ledger?.totals.shipments],
             ].map(([label, n]) => (
               <article key={label as string} className="tile">

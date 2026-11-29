@@ -483,6 +483,8 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, scripts
 	mux.HandleFunc("POST /api/order", d.handleOrder(addrs))
 	mux.HandleFunc("POST /api/leader/kill", d.handleLeader("kill"))
 	mux.HandleFunc("POST /api/leader/restart", d.handleLeader("restart"))
+	mux.HandleFunc("POST /api/controller/kill", d.handleController("kill"))
+	mux.HandleFunc("POST /api/controller/restart", d.handleController("restart"))
 	mux.HandleFunc("POST /api/payment/kill", d.handleRole("payment", "kill"))
 	mux.HandleFunc("POST /api/payment/restart", d.handleRole("payment", "restart"))
 	mux.HandleFunc("POST /api/checkout/kill", d.handleRole("checkout", "kill"))
@@ -872,6 +874,27 @@ func (d *dash) handleBroker(action string) http.HandlerFunc {
 			return
 		}
 		cmd := exec.Command(filepath.Join(d.scripts, "cluster.sh"), action, strconv.Itoa(i))
+		cmd.Env = append(os.Environ(), "TIMBER_ROOT="+rootDir())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			http.Error(w, fmt.Sprintf("%s: %s", err, string(out)), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	}
+}
+
+// handleController crashes or restarts the controller through cluster.sh.
+// While it is down a healthy leader keeps serving; a failed leader is not
+// replaced until the controller is back. A restart resumes the saved
+// epoch and leader without spending a new one.
+func (d *dash) handleController(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if d.scripts == "" {
+			http.Error(w, "dashboard started without -scripts", http.StatusNotImplemented)
+			return
+		}
+		cmd := exec.Command(filepath.Join(d.scripts, "cluster.sh"), action, "c")
 		cmd.Env = append(os.Environ(), "TIMBER_ROOT="+rootDir())
 		if out, err := cmd.CombinedOutput(); err != nil {
 			http.Error(w, fmt.Sprintf("%s: %s", err, string(out)), http.StatusInternalServerError)

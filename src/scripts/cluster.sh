@@ -10,6 +10,8 @@
 #                         again on their existing logs
 #   cluster.sh kill i     crash broker i (SIGKILL)
 #   cluster.sh restart i  start broker i again on its existing log
+#   cluster.sh kill c     crash the controller (SIGKILL)
+#   cluster.sh restart c  start the controller again on its saved epoch
 #
 # Broker i listens on 127.0.0.1:(7000+i) and keeps its log in
 # $TIMBER_ROOT/b<i> (default /tmp/timber/b<i>). The controller keeps its
@@ -28,7 +30,7 @@ mkdir -p "$log"
 src=$(cd "$(dirname "$0")/.." && pwd)
 
 usage() {
-	sed -n '5,13s/^# //p' "$0" >&2
+	sed -n '5,15s/^# //p' "$0" >&2
 	exit 2
 }
 
@@ -112,6 +114,15 @@ resume)
 	;;
 kill | restart)
 	i=${2:-}
+	if [[ $i == c ]]; then
+		if [[ $1 == kill ]]; then
+			signal "c" KILL
+		else
+			signal "c" TERM
+			launch_controller
+		fi
+		exit 0
+	fi
 	[[ $i =~ ^[0-9]+$ && -f $root/n && $i -lt $(cat "$root/n") ]] || usage
 	if [[ $1 == kill ]]; then
 		signal "b$i" KILL
