@@ -121,7 +121,7 @@ func TestDelivery(t *testing.T) {
 		dur = time.Second
 	}
 	for _, pubs := range []int{1, 4, 16} {
-		row, _, err := run(context.Background(), brokers, pubs, 1024, 100, 500*time.Millisecond, dur, "b2", true)
+		row, _, err := run(context.Background(), brokers, pubs, 1024, 100, 500*time.Millisecond, dur, "publishers", true)
 		if err != nil {
 			t.Fatalf("%d publishers: %v", pubs, err)
 		}
@@ -129,8 +129,8 @@ func TestDelivery(t *testing.T) {
 		if len(cols) != len(strings.Split(header, ",")) {
 			t.Fatalf("%d publishers: row %q has %d columns, want %d", pubs, row, len(cols), len(strings.Split(header, ",")))
 		}
-		if cols[11] != "b2" {
-			t.Errorf("%d publishers: series %q, want b2", pubs, cols[11])
+		if cols[11] != "publishers" {
+			t.Errorf("%d publishers: series %q, want publishers", pubs, cols[11])
 		}
 		d99, err := strconv.ParseFloat(cols[13], 64)
 		if err != nil {

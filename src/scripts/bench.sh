@@ -24,7 +24,9 @@ stop_cluster() { "$scripts/cluster.sh" stop; }
 trap stop_cluster EXIT
 trap 'exit 130' INT
 
-"$root/bin/bench" -header
+# cluster.sh builds bench only when it starts a cluster, so the header
+# comes from the source.
+(cd "$scripts/.." && go run ./cmd/bench -header)
 
 for n in 1 3 5; do
 	"$scripts/cluster.sh" start "$n" >/dev/null
@@ -69,6 +71,6 @@ echo '{"b0->b1":{"delay":"500us"},"b1->b0":{"delay":"500us"},"b0->b2":{"delay":"
 sleep 0.3
 for pubs in 1 2 4 8 16; do
 	for ((r = 1; r <= runs; r++)); do
-		"$root/bin/bench" -b "$peers" -publishers "$pubs" -size 1024 -rate 100 -duration "$duration" -delivery -series b2
+		"$root/bin/bench" -b "$peers" -publishers "$pubs" -size 1024 -rate 100 -duration "$duration" -delivery -series publishers
 	done
 done

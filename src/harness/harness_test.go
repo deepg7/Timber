@@ -23,6 +23,25 @@ func clientRecords(recs []timber.Record) []timber.Record {
 	return slices.DeleteFunc(slices.Clone(recs), func(r timber.Record) bool { return r.Topic == timber.EpochTopic })
 }
 
+// firstCopies returns recs with only the first copy of each publish. A
+// publish the client sent again after a timeout may be stored twice, which
+// the system allows; the copies share a publisher ID and sequence number.
+func firstCopies(recs []timber.Record) []timber.Record {
+	type publish struct {
+		id  string
+		seq uint64
+	}
+	seen := map[publish]bool{}
+	var out []timber.Record
+	for _, r := range recs {
+		if p := (publish{r.PublisherID, r.Seq}); !seen[p] {
+			seen[p] = true
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func publish(t *testing.T, c *client.Client, topic, data string) timber.PublishAck {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -262,7 +281,9 @@ func TestBlockedAckLink(t *testing.T) {
 // TestClientLinkBlocked blocks one client's link to the leader. The other
 // brokers send it back to the leader, so its publishes fail and none is
 // stored, while another client still publishes. Once the link heals, the
-// first client publishes again.
+// first client publishes again. Both clients give up on an attempt after
+// 500 ms, so a slow commit can store a publish twice; the log is compared
+// with one copy of each.
 func TestClientLinkBlocked(t *testing.T) {
 	h := Start(t, 3, 6)
 	faults := faultnet.New("pub", filepath.Join(h.dir, "rules.json"), h.seed)
@@ -305,7 +326,7 @@ func TestClientLinkBlocked(t *testing.T) {
 		}
 	}
 	var got []string
-	for _, r := range clientRecords(logs[0]) {
+	for _, r := range firstCopies(clientRecords(logs[0])) {
 		got = append(got, string(r.Data))
 	}
 	if want := []string{"before", "other", "after"}; !reflect.DeepEqual(got, want) {
