@@ -66,10 +66,29 @@ h1 {
 }
 
 .tiles {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
+  width: 100%;
   margin: 20px 0;
+  border-collapse: collapse;
+}
+
+.tiles th {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 2px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.tiles td {
+  padding: 10px 12px;
+  font-size: 34px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 
 .tile {
@@ -289,8 +308,14 @@ button:disabled {
 }
 
 @media (max-width: 640px) {
-  .tiles {
-    grid-template-columns: 1fr;
+  .tiles th,
+  .tiles td {
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+
+  .tiles td {
+    font-size: 24px;
   }
 
   .row {

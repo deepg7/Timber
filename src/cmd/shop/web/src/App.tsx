@@ -54,9 +54,9 @@ interface Ledger {
 }
 
 const STAGES: { key: ShopEvent["stage"]; label: string }[] = [
-  { key: "orders", label: "Orders (unique)" },
-  { key: "payments", label: "Payments (unique)" },
-  { key: "shipments", label: "Shipments (unique)" },
+  { key: "orders", label: "Orders" },
+  { key: "payments", label: "Payments" },
+  { key: "shipments", label: "Shipments" },
 ];
 
 
@@ -339,17 +339,27 @@ export default function App() {
         </section>
       )}
 
-      <section className="tiles">
-        {STAGES.map(({ key, label }) => (
-          <article key={key} className={`tile ${key}`}>
-            <h2>
-              <i className={`dot ${key}`} aria-hidden="true" />
-              {label}
-            </h2>
-            <p className="count">{(key === "orders" ? stats.uniqueOrders : stats[key]).toLocaleString()}</p>
-          </article>
-        ))}
-      </section>
+      <table className="tiles">
+        <thead>
+          <tr>
+            {STAGES.map(({ key, label }) => (
+              <th key={key} className={key}>
+                <i className={`dot ${key}`} aria-hidden="true" />
+                {label}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            {STAGES.map(({ key }) => (
+              <td key={key} className={key}>
+                {(key === "orders" ? stats.uniqueOrders : stats[key]).toLocaleString()}
+              </td>
+            ))}
+          </tr>
+        </tbody>
+      </table>
 
 
       <section className={balanced ? "check ok" : "check"} role="status">
