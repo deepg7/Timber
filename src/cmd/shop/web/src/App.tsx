@@ -24,6 +24,7 @@ interface Stats {
   paymentDown: boolean;
   checkoutDown: boolean;
   shippingDown: boolean;
+  uniqueShipments: number;
   uniqueOrders: number;
   rate: number;
   lastOrderAt: number;
@@ -78,6 +79,7 @@ const BLANK: Stats = {
   paymentDown: false,
   checkoutDown: false,
   shippingDown: false,
+  uniqueShipments: 0,
   uniqueOrders: 0,
   rate: 1,
   lastOrderAt: 0,
@@ -353,15 +355,26 @@ export default function App() {
       )}
 
       <section className="tiles">
-        {STAGES.map(({ key, label }) => (
-          <article key={key} className={`tile ${key}`}>
-            <h2>
-              <i className={`dot ${key}`} aria-hidden="true" />
-              {label}
-            </h2>
-            <p className="count">{(key === "orders" ? stats.uniqueOrders : stats[key]).toLocaleString()}</p>
-          </article>
-        ))}
+        {STAGES.map(({ key, label }) => {
+          const records = key === "orders" ? stats.orders : stats[key];
+          const uniq =
+            key === "orders" ? stats.uniqueOrders : key === "payments" ? stats.uniqueCharges : stats.uniqueShipments;
+          const copies = records - uniq;
+          return (
+            <article key={key} className={`tile ${key}`}>
+              <h2>
+                <i className={`dot ${key}`} aria-hidden="true" />
+                {label}
+              </h2>
+              <p className="count">{uniq.toLocaleString()}</p>
+              <p className="copies">
+                {copies > 0
+                  ? `${copies.toLocaleString()} retry cop${copies === 1 ? "y" : "ies"} stored`
+                  : "no retry copies"}
+              </p>
+            </article>
+          );
+        })}
       </section>
 
 

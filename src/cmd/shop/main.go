@@ -51,22 +51,23 @@ type order struct {
 // stats is what the dashboard shows: the per-stage counts read from the
 // topics themselves, the exactly-once check, and the cluster facts.
 type stats struct {
-	Orders        int64   `json:"orders"`
-	UniqueOrders  int64   `json:"uniqueOrders"` // distinct order IDs
-	Payments      int64   `json:"payments"`
-	Shipments     int64   `json:"shipments"`
-	UniqueCharges int64   `json:"uniqueCharges"`
-	RevenueCents  int64   `json:"revenueCents"`
-	Leader        int     `json:"leader"` // live: whoever the controller names, -1 = none
-	Epoch         uint64  `json:"epoch"`  // the current epoch from the controller
-	Brokers       int     `json:"brokers"`
-	LeaderDown    bool    `json:"leaderDown"`   // the dashboard crashed it via the button
-	PaymentDown   bool    `json:"paymentDown"`  // same, for the payment service
-	CheckoutDown  bool    `json:"checkoutDown"` // the stream has been stopped
-	ShippingDown  bool    `json:"shippingDown"` // same, for the shipping service
-	Rate          float64 `json:"rate"`         // the stream's orders per second
-	LastOrderAt   int64   `json:"lastOrderAt"`  // unix ms, for the stall banner
-	AsOf          string  `json:"asOf"`         // last topic number seen, per topic
+	Orders          int64   `json:"orders"`
+	UniqueOrders    int64   `json:"uniqueOrders"` // distinct order IDs
+	Payments        int64   `json:"payments"`
+	Shipments       int64   `json:"shipments"`
+	UniqueCharges   int64   `json:"uniqueCharges"`
+	UniqueShipments int64   `json:"uniqueShipments"` // distinct order IDs shipped
+	RevenueCents    int64   `json:"revenueCents"`
+	Leader          int     `json:"leader"` // live: whoever the controller names, -1 = none
+	Epoch           uint64  `json:"epoch"`  // the current epoch from the controller
+	Brokers         int     `json:"brokers"`
+	LeaderDown      bool    `json:"leaderDown"`   // the dashboard crashed it via the button
+	PaymentDown     bool    `json:"paymentDown"`  // same, for the payment service
+	CheckoutDown    bool    `json:"checkoutDown"` // the stream has been stopped
+	ShippingDown    bool    `json:"shippingDown"` // same, for the shipping service
+	Rate            float64 `json:"rate"`         // the stream's orders per second
+	LastOrderAt     int64   `json:"lastOrderAt"`  // unix ms, for the stall banner
+	AsOf            string  `json:"asOf"`         // last topic number seen, per topic
 }
 
 // event is one committed record, pushed to the dashboard over SSE.
@@ -467,6 +468,7 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, scripts
 		subs:        map[chan event]struct{}{},
 		unique:      map[string]bool{},
 		orderedOnce: map[string]bool{},
+		shippedOnce: map[string]bool{},
 	}
 
 	mux := http.NewServeMux()
@@ -530,6 +532,7 @@ type dash struct {
 	last         map[string]uint64 // per topic: the last topic number seen
 	unique       map[string]bool   // order IDs charged, for exactly-once
 	orderedOnce  map[string]bool   // order IDs seen on the orders topic
+	shippedOnce  map[string]bool   // order IDs shipped, for the live counts
 	leaderDown   bool
 	paymentDown  bool
 	checkoutDown bool
@@ -568,6 +571,10 @@ func (d *dash) apply(rec timber.Record) {
 		}
 	case "shipments":
 		d.st.Shipments++
+		if !d.shippedOnce[o.OrderID] {
+			d.shippedOnce[o.OrderID] = true
+			d.st.UniqueShipments++
+		}
 	}
 	if d.last == nil {
 		d.last = map[string]uint64{}
@@ -594,6 +601,7 @@ func (d *dash) handleStats(w http.ResponseWriter, req *http.Request) {
 	st.CheckoutDown = d.checkoutDown
 	st.ShippingDown = d.shippingDown
 	st.UniqueOrders = d.st.UniqueOrders
+	st.UniqueShipments = d.st.UniqueShipments
 	d.mu.Lock()
 	st.Rate = d.rate
 	d.mu.Unlock()
