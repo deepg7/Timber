@@ -128,6 +128,44 @@ function ClusterPanel() {
   const ctrlAct = (a: string) =>
     fetch(`/api/controller/${a}`, { method: "POST" }).catch(() => {});
 
+  const [pfrom, setPfrom] = useState("b0");
+  const [pto, setPto] = useState("b1");
+  const names = [...Array(cluster?.brokers?.length ?? 3).keys()].map((i) => `b${i}`).concat("c");
+
+  // part cuts or heals both directions of the picked link in one click,
+  // applied through the same PUT the rules text uses.
+  const part = async (block: boolean) => {
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(rules || "{}");
+    } catch {
+      setMsg("rules text is not valid JSON — fix or Apply it first");
+      return;
+    }
+    const k1 = `${pfrom}->${pto}`;
+    const k2 = `${pto}->${pfrom}`;
+    if (block) {
+      for (const k of [k1, k2]) {
+        obj[k] = { ...((obj[k] ?? {}) as object), block: true };
+      }
+    } else {
+      delete obj[k1];
+      delete obj[k2];
+    }
+    const body = JSON.stringify(obj, null, 2);
+    const r = await fetch("/api/rules", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    if (r.ok) {
+      setRules(body);
+      setMsg(block ? `${pfrom} ↔ ${pto} cut — heal when ready` : `${pfrom} ↔ ${pto} healed`);
+    } else {
+      setMsg(`rejected: ${await r.text()}`);
+    }
+  };
+
   const applyRules = async () => {
     const r = await fetch("/api/rules", {
       method: "PUT",
@@ -184,8 +222,30 @@ function ClusterPanel() {
           Partition b0↔b1
         </button>
         <button onClick={() => preset({ "b0->b1": { drop: 0.3 } })}>Drop 30% b0→b1</button>
+        <select value={pfrom} onChange={(e) => setPfrom(e.target.value)}>
+          {names.map((n) => (
+            <option key={n}>{n}</option>
+          ))}
+        </select>
+        <span className="hint">↔</span>
+        <select value={pto} onChange={(e) => setPto(e.target.value)}>
+          {names.map((n) => (
+            <option key={n}>{n}</option>
+          ))}
+        </select>
+        <button className="danger" onClick={() => part(true)} disabled={pfrom === pto}>
+          Cut link
+        </button>
+        <button onClick={() => part(false)} disabled={pfrom === pto}>
+          Heal link
+        </button>
         {msg && <p className="hint">{msg}</p>}
       </div>
+      <p className="hint">
+        any pair, including the controller (c) — a leader cut from every
+        follower stalls writes until healed; a broker cut from the
+        controller cannot learn a new epoch.
+      </p>
 
       <h3 className="sect">Logs</h3>
       <div className="controls">
