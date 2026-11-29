@@ -721,8 +721,14 @@ func (d *dash) handleLedger(addrs []string) http.HandlerFunc {
 				revenue += o.AmountCents
 			}
 		}
+		shippedOnce := map[string]bool{}
+		var shippedUnique int64
 		for _, o := range shipped {
 			touch(o).Shipped = true
+			if !shippedOnce[o.OrderID] {
+				shippedOnce[o.OrderID] = true
+				shippedUnique++
+			}
 		}
 		out := make([]ledgerRow, 0, len(ids))
 		for _, id := range ids {
@@ -741,6 +747,8 @@ func (d *dash) handleLedger(addrs []string) http.HandlerFunc {
 				"uniqueCharges": unique,
 				"duplicates":    len(paid) - int(unique),
 				"shipments":     len(shipped),
+				"uniqueShipped": shippedUnique,
+				"shippedCopies": len(shipped) - int(shippedUnique),
 				"revenueCents":  revenue,
 			},
 		})

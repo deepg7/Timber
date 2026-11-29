@@ -50,6 +50,8 @@ interface Ledger {
     uniqueCharges: number;
     duplicates: number;
     shipments: number;
+    uniqueShipped: number;
+    shippedCopies: number;
     revenueCents: number;
   };
 }
@@ -461,6 +463,7 @@ export default function App() {
               ["Charge records", ledger?.totals.charges],
               ["Retry copies not charged", ledger?.totals.duplicates],
               ["Shipments", ledger?.totals.shipments],
+              ["Retry copies not shipped", ledger?.totals.shippedCopies],
             ].map(([label, n]) => (
               <article key={label as string} className="tile">
                 <h2>{label}</h2>
