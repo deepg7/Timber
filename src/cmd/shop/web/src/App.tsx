@@ -23,6 +23,7 @@ interface Stats {
   leaderDown: boolean;
   paymentDown: boolean;
   checkoutDown: boolean;
+  shippingDown: boolean;
   uniqueOrders: number;
   rate: number;
   lastOrderAt: number;
@@ -74,6 +75,7 @@ const BLANK: Stats = {
   leaderDown: false,
   paymentDown: false,
   checkoutDown: false,
+  shippingDown: false,
   uniqueOrders: 0,
   rate: 1,
   lastOrderAt: 0,
@@ -276,7 +278,7 @@ export default function App() {
     };
   }, []);
 
-  const act = (base: "leader" | "payment" | "checkout", a: "kill" | "restart") =>
+  const act = (base: "leader" | "payment" | "checkout" | "shipping", a: "kill" | "restart") =>
     fetch(`/api/${base}/${a}`, { method: "POST" }).then(loadStats).catch(() => {});
 
   const applyRate = () => {
@@ -377,6 +379,12 @@ export default function App() {
         </button>
         <button onClick={() => act("payment", "restart")} disabled={!stats.paymentDown}>
           Restart payment
+        </button>
+        <button className="danger" onClick={() => act("shipping", "kill")} disabled={stats.shippingDown}>
+          {stats.shippingDown ? "Shipping is down" : "Crash shipping"}
+        </button>
+        <button onClick={() => act("shipping", "restart")} disabled={!stats.shippingDown}>
+          Restart shipping
         </button>
         <button onClick={() => act("checkout", "kill")} disabled={stats.checkoutDown}>
           {stats.checkoutDown ? "Stream stopped — draining" : "Stop stream & drain"}

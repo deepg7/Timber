@@ -63,6 +63,7 @@ type stats struct {
 	LeaderDown    bool    `json:"leaderDown"`   // the dashboard crashed it via the button
 	PaymentDown   bool    `json:"paymentDown"`  // same, for the payment service
 	CheckoutDown  bool    `json:"checkoutDown"` // the stream has been stopped
+	ShippingDown  bool    `json:"shippingDown"` // same, for the shipping service
 	Rate          float64 `json:"rate"`         // the stream's orders per second
 	LastOrderAt   int64   `json:"lastOrderAt"`  // unix ms, for the stall banner
 	AsOf          string  `json:"asOf"`         // last topic number seen, per topic
@@ -489,6 +490,8 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, scripts
 	mux.HandleFunc("POST /api/payment/restart", d.handleRole("payment", "restart"))
 	mux.HandleFunc("POST /api/checkout/kill", d.handleRole("checkout", "kill"))
 	mux.HandleFunc("POST /api/checkout/restart", d.handleRole("checkout", "restart"))
+	mux.HandleFunc("POST /api/shipping/kill", d.handleRole("shipping", "kill"))
+	mux.HandleFunc("POST /api/shipping/restart", d.handleRole("shipping", "restart"))
 	mux.HandleFunc("POST /api/rate", d.handleRate)
 	if web != "" {
 		mux.Handle("/", http.FileServer(http.Dir(web)))
@@ -530,6 +533,7 @@ type dash struct {
 	leaderDown   bool
 	paymentDown  bool
 	checkoutDown bool
+	shippingDown bool
 	subs         map[chan event]struct{}
 }
 
@@ -588,6 +592,7 @@ func (d *dash) handleStats(w http.ResponseWriter, req *http.Request) {
 	st.LeaderDown = d.leaderDown
 	st.PaymentDown = d.paymentDown
 	st.CheckoutDown = d.checkoutDown
+	st.ShippingDown = d.shippingDown
 	st.UniqueOrders = d.st.UniqueOrders
 	d.mu.Lock()
 	st.Rate = d.rate
@@ -1078,9 +1083,12 @@ func (d *dash) handleRole(role, action string) http.HandlerFunc {
 			return
 		}
 		d.mu.Lock()
-		if role == "payment" {
+		switch role {
+		case "payment":
 			d.paymentDown = action == "kill"
-		} else {
+		case "shipping":
+			d.shippingDown = action == "kill"
+		default:
 			d.checkoutDown = action == "kill"
 		}
 		d.mu.Unlock()
