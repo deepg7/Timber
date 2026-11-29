@@ -6,6 +6,8 @@
 #                         the controller, and wait until it names a leader
 #   cluster.sh stop       stop every broker and the controller, keeping
 #                         their logs
+#   cluster.sh resume     build, then start every broker and the controller
+#                         again on their existing logs
 #   cluster.sh kill i     crash broker i (SIGKILL)
 #   cluster.sh restart i  start broker i again on its existing log
 #
@@ -26,7 +28,7 @@ mkdir -p "$log"
 src=$(cd "$(dirname "$0")/.." && pwd)
 
 usage() {
-	sed -n '5,11s/^# //p' "$0" >&2
+	sed -n '5,13s/^# //p' "$0" >&2
 	exit 2
 }
 
@@ -99,6 +101,14 @@ start)
 	;;
 stop)
 	stop_all
+	;;
+resume)
+	[[ -f $root/n ]] || usage
+	stop_all
+	(cd "$src" && go build -o "$root/bin/" ./cmd/...)
+	for ((i = 0; i < $(cat "$root/n"); i++)); do launch "$i"; done
+	launch_controller
+	echo "resumed $(cat "$root/n") brokers and the controller: $(peers)"
 	;;
 kill | restart)
 	i=${2:-}
