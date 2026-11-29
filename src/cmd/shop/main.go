@@ -1156,7 +1156,7 @@ func (d *dash) relaunch(role string) error {
 	}
 	cmd := exec.Command(filepath.Join(root, "bin", "shop"), args...)
 	cmd.Env = os.Environ()
-	out, outErr := os.OpenFile(filepath.Join(root, role+".out"),
+	out, outErr := os.OpenFile(filepath.Join(logDir(), role+".out"),
 		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if outErr == nil {
 		cmd.Stdout, cmd.Stderr = out, out
