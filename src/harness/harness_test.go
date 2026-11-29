@@ -58,7 +58,7 @@ func publish(t *testing.T, c *client.Client, topic, data string) timber.PublishA
 // majority, the restarted broker serves again, and all three logs
 // converge to identical copies. This is the -short smoke test.
 func TestKillRestart(t *testing.T) {
-	h := Start(t, 3, 1)
+	h := Start(t, 3, scenarioSeed(t, 1))
 	c := h.newClient("", nil)
 
 	publish(t, c, "orders", "before")
@@ -87,7 +87,7 @@ func TestKillRestart(t *testing.T) {
 // restarted controller must carry on from what it saved: the same leader
 // if it had named one, or else the next epoch.
 func TestControllerKillFreeze(t *testing.T) {
-	h := Start(t, 3, 5)
+	h := Start(t, 3, scenarioSeed(t, 5))
 	stop := h.StartWorkload()
 
 	dir := filepath.Join(h.dir, "data", "c")
@@ -129,13 +129,13 @@ func TestControllerKillFreeze(t *testing.T) {
 
 // TestFreezeThaw freezes the leader: a publish inside the freeze gets no
 // reply within half a second, and after the thaw publishes work again.
-// The freeze is shorter than the controller's detection timeout, so the
-// leader is not replaced.
+// Both records end up in every log once. The freeze is shorter than the
+// controller's detection timeout, so the leader is not replaced.
 func TestFreezeThaw(t *testing.T) {
 	if testing.Short() {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
-	h := Start(t, 3, 2)
+	h := Start(t, 3, scenarioSeed(t, 2))
 	c := h.newClient("", nil)
 
 	h.Freeze(0)
@@ -150,9 +150,31 @@ func TestFreezeThaw(t *testing.T) {
 	}
 
 	h.Thaw(0)
-	ack := publish(t, c, "orders", "thawed")
-	if ack.TopicNum != 1 {
-		t.Fatalf("post-thaw publish acked orders#%d, want #1: the frozen publish consumed a number", ack.TopicNum)
+	publish(t, c, "orders", "thawed")
+
+	// The leader still handles the frozen publish once thawed. The client
+	// gave up on it and closed that connection, so the thawed publish came
+	// on a new one, and either can land first.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		l0, err := storage.ReadAll(filepath.Join(h.dir, "data", "b0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(clientRecords(l0)) >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	for i, l := range h.FinalLogs(5 * time.Second) {
+		var got []string
+		for _, r := range clientRecords(l) {
+			got = append(got, string(r.Data))
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, []string{"frozen", "thawed"}) {
+			t.Errorf("b%d holds %q, want frozen and thawed once each", i, got)
+		}
 	}
 }
 
@@ -163,7 +185,7 @@ func TestTearTail(t *testing.T) {
 	if testing.Short() {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
-	h := Start(t, 3, 3)
+	h := Start(t, 3, scenarioSeed(t, 3))
 	c := h.newClient("", nil)
 	for k := range 5 {
 		publish(t, c, "orders", fmt.Sprintf("rec-%d", k))
@@ -192,7 +214,7 @@ func TestBlockedLinkCatchUp(t *testing.T) {
 	if testing.Short() {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
-	h := Start(t, 3, 4)
+	h := Start(t, 3, scenarioSeed(t, 4))
 	c := h.newClient("", nil)
 	publish(t, c, "orders", "first")
 
@@ -239,7 +261,7 @@ func TestBlockedAckLink(t *testing.T) {
 	if testing.Short() {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
-	h := Start(t, 3, 7)
+	h := Start(t, 3, scenarioSeed(t, 7))
 	c := h.newClient("", nil)
 	publish(t, c, "orders", "first")
 
@@ -285,7 +307,7 @@ func TestBlockedAckLink(t *testing.T) {
 // 500 ms, so a slow commit can store a publish twice; the log is compared
 // with one copy of each.
 func TestClientLinkBlocked(t *testing.T) {
-	h := Start(t, 3, 6)
+	h := Start(t, 3, scenarioSeed(t, 6))
 	faults := faultnet.New("pub", filepath.Join(h.dir, "rules.json"), h.seed)
 	t.Cleanup(faults.Close)
 	newClient := func(faults *faultnet.Net) *client.Client {

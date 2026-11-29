@@ -62,6 +62,7 @@ func (h *Harness) followers(k int) []int {
 // as long as fault says, and heals it. Publishes must keep being
 // acknowledged while the fault lasts, and the run must pass checkRun.
 func testFault(t *testing.T, seed int64, fault func(h *Harness) (keep time.Duration, heal func())) {
+	seed = scenarioSeed(t, seed)
 	for _, n := range sizes() {
 		t.Run(fmt.Sprintf("%d brokers", n), func(t *testing.T) {
 			h := Start(t, n, seed+int64(n))
@@ -132,9 +133,10 @@ func checkRun(t *testing.T, events []history.Event, logs [][]timber.Record) {
 
 // TestNoFaults is the baseline: the workload runs on a healthy cluster.
 func TestNoFaults(t *testing.T) {
+	seed := scenarioSeed(t, 100)
 	for _, n := range sizes() {
 		t.Run(fmt.Sprintf("%d brokers", n), func(t *testing.T) {
-			h := Start(t, n, 100+int64(n))
+			h := Start(t, n, seed+int64(n))
 			stop := h.StartWorkload()
 			time.Sleep(time.Second)
 			checkRun(t, stop(), h.FinalLogs(10*time.Second))
@@ -145,9 +147,10 @@ func TestNoFaults(t *testing.T) {
 // TestDeliveryTime runs the standard load on a healthy cluster: readers
 // must get 99% of records within 100 ms of their acknowledgement.
 func TestDeliveryTime(t *testing.T) {
+	seed := scenarioSeed(t, 200)
 	for _, n := range sizes() {
 		t.Run(fmt.Sprintf("%d brokers", n), func(t *testing.T) {
-			h := Start(t, n, 200+int64(n))
+			h := Start(t, n, seed+int64(n))
 			stop := h.StartStandardLoad()
 			time.Sleep(brief(5 * time.Second))
 			events := stop()

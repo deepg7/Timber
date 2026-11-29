@@ -15,9 +15,10 @@ import (
 // follower goes first, then the leader. Each must drop the torn record,
 // catch up, and lose nothing that was acknowledged.
 func TestTornWrite(t *testing.T) {
+	seed := scenarioSeed(t, 200)
 	for _, n := range sizes() {
 		t.Run(fmt.Sprintf("%d brokers", n), func(t *testing.T) {
-			h := Start(t, n, 200+int64(n))
+			h := Start(t, n, seed+int64(n))
 			stop := h.StartWorkload()
 			var restarted time.Time
 			for _, i := range []int{n - 1, 0} { // a follower, then the leader
@@ -43,9 +44,10 @@ func TestTornWrite(t *testing.T) {
 // acknowledged record may be lost, and the cluster must serve publishes
 // again afterwards.
 func TestAllCrash(t *testing.T) {
+	seed := scenarioSeed(t, 300)
 	for _, n := range sizes() {
 		t.Run(fmt.Sprintf("%d brokers", n), func(t *testing.T) {
-			h := Start(t, n, 300+int64(n))
+			h := Start(t, n, seed+int64(n))
 			stop := h.StartWorkload()
 			time.Sleep(time.Second)
 

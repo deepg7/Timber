@@ -1,0 +1,5 @@
+--- FAIL: TestFreezeThaw (3.56s)
+    harness_test.go:119: harness: n=3 seed=1 dir=/tmp/timber-run-2406114084
+    harness_test.go:136: post-thaw publish acked orders#0, want #1: the frozen publish consumed a number
+    harness.go:145: test failed; keeping run dir /tmp/timber-run-2406114084
+FAIL
