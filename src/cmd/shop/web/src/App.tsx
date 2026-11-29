@@ -442,7 +442,7 @@ export default function App() {
               ["Order records", ledger?.totals.orders],
               ["Unique orders", ledger?.totals.uniqueOrders],
               ["Charge records", ledger?.totals.charges],
-              ["Duplicate charges", ledger?.totals.duplicates],
+              ["Retry copies", ledger?.totals.duplicates],
               ["Shipments", ledger?.totals.shipments],
             ].map(([label, n]) => (
               <article key={label as string} className="tile">
