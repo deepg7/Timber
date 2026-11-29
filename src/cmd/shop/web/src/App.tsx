@@ -463,13 +463,13 @@ export default function App() {
             <strong>{money(ledger?.totals.revenueCents ?? 0)}</strong>
             {(ledger?.totals.orders ?? 0) > (ledger?.totals.uniqueOrders ?? 0) && (
               <>
-                {" "}· {ledger?.totals.orders} records stored —{" "}
+                {" "}· {ledger?.totals.orders} order records stored,{" "}
                 {(ledger?.totals.orders ?? 0) - (ledger?.totals.uniqueOrders ?? 0)}{" "}
                 retry cop
                 {(ledger?.totals.orders ?? 0) - (ledger?.totals.uniqueOrders ?? 0) === 1
                   ? "y"
-                  : "ies"}{" "}
-                charged once
+                  : "ies"}
+                {" "}— every order charged once
               </>
             )}
           </p>
