@@ -110,8 +110,8 @@ func TestControllerKillFreeze(t *testing.T) {
 
 // TestFreezeThaw freezes the leader: a publish inside the freeze gets no
 // reply within half a second, and after the thaw publishes work again.
-// The freeze is shorter than the controller's detection timeout, so the
-// leader is not replaced.
+// Both records end up in every log once. The freeze is shorter than the
+// controller's detection timeout, so the leader is not replaced.
 func TestFreezeThaw(t *testing.T) {
 	if testing.Short() {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
@@ -131,9 +131,31 @@ func TestFreezeThaw(t *testing.T) {
 	}
 
 	h.Thaw(0)
-	ack := publish(t, c, "orders", "thawed")
-	if ack.TopicNum != 1 {
-		t.Fatalf("post-thaw publish acked orders#%d, want #1: the frozen publish consumed a number", ack.TopicNum)
+	publish(t, c, "orders", "thawed")
+
+	// The leader still handles the frozen publish once thawed. The client
+	// gave up on it and closed that connection, so the thawed publish came
+	// on a new one, and either can land first.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		l0, err := storage.ReadAll(filepath.Join(h.dir, "data", "b0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(clientRecords(l0)) >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	for i, l := range h.FinalLogs(5 * time.Second) {
+		var got []string
+		for _, r := range clientRecords(l) {
+			got = append(got, string(r.Data))
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, []string{"frozen", "thawed"}) {
+			t.Errorf("b%d holds %q, want frozen and thawed once each", i, got)
+		}
 	}
 }
 
