@@ -398,6 +398,13 @@ export default function App() {
             </button>
           ))}
         </div>
+        <div className="row head">
+          <span>stage</span>
+          <span className="id">order</span>
+          <span className="what">event</span>
+          <span className="amount">amount</span>
+          <span className="when">time</span>
+        </div>
         {feed.filter((ev) => filter === "all" || ev.stage === filter).length === 0 && (
           <p className="empty">No events yet — place an order.</p>
         )}

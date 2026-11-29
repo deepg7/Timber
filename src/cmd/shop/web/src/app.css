@@ -246,6 +246,15 @@ button:disabled {
   text-overflow: ellipsis;
 }
 
+.row.head {
+  padding: 7px 14px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
 .row:last-child {
   border-bottom: 0;
 }
@@ -299,7 +308,8 @@ button:disabled {
 
   .row .id,
   .row .what em,
-  .row time {
+  .row time,
+  .row .when {
     display: none;
   }
 }
