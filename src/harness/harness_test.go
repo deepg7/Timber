@@ -39,7 +39,7 @@ func publish(t *testing.T, c *client.Client, topic, data string) timber.PublishA
 // majority, the restarted broker serves again, and all three logs
 // converge to identical copies. This is the -short smoke test.
 func TestKillRestart(t *testing.T) {
-	h := Start(t, 3, 1)
+	h := Start(t, 3, scenarioSeed(t, 1))
 	c := h.newClient("", nil)
 
 	publish(t, c, "orders", "before")
@@ -68,7 +68,7 @@ func TestKillRestart(t *testing.T) {
 // restarted controller must carry on from what it saved: the same leader
 // if it had named one, or else the next epoch.
 func TestControllerKillFreeze(t *testing.T) {
-	h := Start(t, 3, 5)
+	h := Start(t, 3, scenarioSeed(t, 5))
 	stop := h.StartWorkload()
 
 	dir := filepath.Join(h.dir, "data", "c")
@@ -116,7 +116,7 @@ func TestFreezeThaw(t *testing.T) {
 	if testing.Short() {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
-	h := Start(t, 3, 2)
+	h := Start(t, 3, scenarioSeed(t, 2))
 	c := h.newClient("", nil)
 
 	h.Freeze(0)
@@ -144,7 +144,7 @@ func TestTearTail(t *testing.T) {
 	if testing.Short() {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
-	h := Start(t, 3, 3)
+	h := Start(t, 3, scenarioSeed(t, 3))
 	c := h.newClient("", nil)
 	for k := range 5 {
 		publish(t, c, "orders", fmt.Sprintf("rec-%d", k))
@@ -173,7 +173,7 @@ func TestBlockedLinkCatchUp(t *testing.T) {
 	if testing.Short() {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
-	h := Start(t, 3, 4)
+	h := Start(t, 3, scenarioSeed(t, 4))
 	c := h.newClient("", nil)
 	publish(t, c, "orders", "first")
 
@@ -220,7 +220,7 @@ func TestBlockedAckLink(t *testing.T) {
 	if testing.Short() {
 		t.Skip("process-heavy; TestKillRestart covers the harness in CI")
 	}
-	h := Start(t, 3, 7)
+	h := Start(t, 3, scenarioSeed(t, 7))
 	c := h.newClient("", nil)
 	publish(t, c, "orders", "first")
 
@@ -264,7 +264,7 @@ func TestBlockedAckLink(t *testing.T) {
 // stored, while another client still publishes. Once the link heals, the
 // first client publishes again.
 func TestClientLinkBlocked(t *testing.T) {
-	h := Start(t, 3, 6)
+	h := Start(t, 3, scenarioSeed(t, 6))
 	faults := faultnet.New("pub", filepath.Join(h.dir, "rules.json"), h.seed)
 	t.Cleanup(faults.Close)
 	newClient := func(faults *faultnet.Net) *client.Client {
