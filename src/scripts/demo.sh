@@ -34,10 +34,13 @@ peers=127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
 trap 'exit 130' INT
 
 (cd "$scripts/.." && go build -o "$root/bin" ./cmd/shop) || exit 1
-if [ ! -f "$web/dist/index.html" ]; then
-	echo "dashboard not built; run: (cd $web && npm install && npm run build)" >&2
-	exit 1
+# The dashboard is built from source on every start, so the page always
+# matches this checkout; the first run installs its packages.
+if [ ! -d "$web/node_modules" ]; then
+	echo "== first run: installing the dashboard's packages"
+	(cd "$web" && npm install) || exit 1
 fi
+(cd "$web" && npm run build) || exit 1
 
 start() { # start <role> [flags...]
 	local role=$1

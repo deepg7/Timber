@@ -51,21 +51,23 @@ type order struct {
 // stats is what the dashboard shows: the per-stage counts read from the
 // topics themselves, the exactly-once check, and the cluster facts.
 type stats struct {
-	Orders        int64   `json:"orders"`
-	UniqueOrders  int64   `json:"uniqueOrders"` // distinct order IDs
-	Payments      int64   `json:"payments"`
-	Shipments     int64   `json:"shipments"`
-	UniqueCharges int64   `json:"uniqueCharges"`
-	RevenueCents  int64   `json:"revenueCents"`
-	Leader        int     `json:"leader"` // live: whoever the controller names, -1 = none
-	Epoch         uint64  `json:"epoch"`  // the current epoch from the controller
-	Brokers       int     `json:"brokers"`
-	LeaderDown    bool    `json:"leaderDown"`   // the dashboard crashed it via the button
-	PaymentDown   bool    `json:"paymentDown"`  // same, for the payment service
-	CheckoutDown  bool    `json:"checkoutDown"` // the stream has been stopped
-	Rate          float64 `json:"rate"`         // the stream's orders per second
-	LastOrderAt   int64   `json:"lastOrderAt"`  // unix ms, for the stall banner
-	AsOf          string  `json:"asOf"`         // last topic number seen, per topic
+	Orders          int64   `json:"orders"`
+	UniqueOrders    int64   `json:"uniqueOrders"` // distinct order IDs
+	Payments        int64   `json:"payments"`
+	Shipments       int64   `json:"shipments"`
+	UniqueCharges   int64   `json:"uniqueCharges"`
+	UniqueShipments int64   `json:"uniqueShipments"` // distinct order IDs shipped
+	RevenueCents    int64   `json:"revenueCents"`
+	Leader          int     `json:"leader"` // live: whoever the controller names, -1 = none
+	Epoch           uint64  `json:"epoch"`  // the current epoch from the controller
+	Brokers         int     `json:"brokers"`
+	LeaderDown      bool    `json:"leaderDown"`   // the dashboard crashed it via the button
+	PaymentDown     bool    `json:"paymentDown"`  // same, for the payment service
+	CheckoutDown    bool    `json:"checkoutDown"` // the stream has been stopped
+	ShippingDown    bool    `json:"shippingDown"` // same, for the shipping service
+	Rate            float64 `json:"rate"`         // the stream's orders per second
+	LastOrderAt     int64   `json:"lastOrderAt"`  // unix ms, for the stall banner
+	AsOf            string  `json:"asOf"`         // last topic number seen, per topic
 }
 
 // event is one committed record, pushed to the dashboard over SSE.
@@ -466,6 +468,7 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, scripts
 		subs:        map[chan event]struct{}{},
 		unique:      map[string]bool{},
 		orderedOnce: map[string]bool{},
+		shippedOnce: map[string]bool{},
 	}
 
 	mux := http.NewServeMux()
@@ -483,10 +486,14 @@ func runDashboard(ctx context.Context, addrs []string, addr, web string, scripts
 	mux.HandleFunc("POST /api/order", d.handleOrder(addrs))
 	mux.HandleFunc("POST /api/leader/kill", d.handleLeader("kill"))
 	mux.HandleFunc("POST /api/leader/restart", d.handleLeader("restart"))
+	mux.HandleFunc("POST /api/controller/kill", d.handleController("kill"))
+	mux.HandleFunc("POST /api/controller/restart", d.handleController("restart"))
 	mux.HandleFunc("POST /api/payment/kill", d.handleRole("payment", "kill"))
 	mux.HandleFunc("POST /api/payment/restart", d.handleRole("payment", "restart"))
 	mux.HandleFunc("POST /api/checkout/kill", d.handleRole("checkout", "kill"))
 	mux.HandleFunc("POST /api/checkout/restart", d.handleRole("checkout", "restart"))
+	mux.HandleFunc("POST /api/shipping/kill", d.handleRole("shipping", "kill"))
+	mux.HandleFunc("POST /api/shipping/restart", d.handleRole("shipping", "restart"))
 	mux.HandleFunc("POST /api/rate", d.handleRate)
 	if web != "" {
 		mux.Handle("/", http.FileServer(http.Dir(web)))
@@ -525,9 +532,11 @@ type dash struct {
 	last         map[string]uint64 // per topic: the last topic number seen
 	unique       map[string]bool   // order IDs charged, for exactly-once
 	orderedOnce  map[string]bool   // order IDs seen on the orders topic
+	shippedOnce  map[string]bool   // order IDs shipped, for the live counts
 	leaderDown   bool
 	paymentDown  bool
 	checkoutDown bool
+	shippingDown bool
 	subs         map[chan event]struct{}
 }
 
@@ -562,6 +571,10 @@ func (d *dash) apply(rec timber.Record) {
 		}
 	case "shipments":
 		d.st.Shipments++
+		if !d.shippedOnce[o.OrderID] {
+			d.shippedOnce[o.OrderID] = true
+			d.st.UniqueShipments++
+		}
 	}
 	if d.last == nil {
 		d.last = map[string]uint64{}
@@ -586,7 +599,9 @@ func (d *dash) handleStats(w http.ResponseWriter, req *http.Request) {
 	st.LeaderDown = d.leaderDown
 	st.PaymentDown = d.paymentDown
 	st.CheckoutDown = d.checkoutDown
+	st.ShippingDown = d.shippingDown
 	st.UniqueOrders = d.st.UniqueOrders
+	st.UniqueShipments = d.st.UniqueShipments
 	d.mu.Lock()
 	st.Rate = d.rate
 	d.mu.Unlock()
@@ -714,8 +729,14 @@ func (d *dash) handleLedger(addrs []string) http.HandlerFunc {
 				revenue += o.AmountCents
 			}
 		}
+		shippedOnce := map[string]bool{}
+		var shippedUnique int64
 		for _, o := range shipped {
 			touch(o).Shipped = true
+			if !shippedOnce[o.OrderID] {
+				shippedOnce[o.OrderID] = true
+				shippedUnique++
+			}
 		}
 		out := make([]ledgerRow, 0, len(ids))
 		for _, id := range ids {
@@ -734,6 +755,8 @@ func (d *dash) handleLedger(addrs []string) http.HandlerFunc {
 				"uniqueCharges": unique,
 				"duplicates":    len(paid) - int(unique),
 				"shipments":     len(shipped),
+				"uniqueShipped": shippedUnique,
+				"shippedCopies": len(shipped) - int(shippedUnique),
 				"revenueCents":  revenue,
 			},
 		})
@@ -872,6 +895,27 @@ func (d *dash) handleBroker(action string) http.HandlerFunc {
 			return
 		}
 		cmd := exec.Command(filepath.Join(d.scripts, "cluster.sh"), action, strconv.Itoa(i))
+		cmd.Env = append(os.Environ(), "TIMBER_ROOT="+rootDir())
+		if out, err := cmd.CombinedOutput(); err != nil {
+			http.Error(w, fmt.Sprintf("%s: %s", err, string(out)), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	}
+}
+
+// handleController crashes or restarts the controller through cluster.sh.
+// While it is down a healthy leader keeps serving; a failed leader is not
+// replaced until the controller is back. A restart resumes the saved
+// epoch and leader without spending a new one.
+func (d *dash) handleController(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if d.scripts == "" {
+			http.Error(w, "dashboard started without -scripts", http.StatusNotImplemented)
+			return
+		}
+		cmd := exec.Command(filepath.Join(d.scripts, "cluster.sh"), action, "c")
 		cmd.Env = append(os.Environ(), "TIMBER_ROOT="+rootDir())
 		if out, err := cmd.CombinedOutput(); err != nil {
 			http.Error(w, fmt.Sprintf("%s: %s", err, string(out)), http.StatusInternalServerError)
@@ -1055,9 +1099,12 @@ func (d *dash) handleRole(role, action string) http.HandlerFunc {
 			return
 		}
 		d.mu.Lock()
-		if role == "payment" {
+		switch role {
+		case "payment":
 			d.paymentDown = action == "kill"
-		} else {
+		case "shipping":
+			d.shippingDown = action == "kill"
+		default:
 			d.checkoutDown = action == "kill"
 		}
 		d.mu.Unlock()
@@ -1109,7 +1156,7 @@ func (d *dash) relaunch(role string) error {
 	}
 	cmd := exec.Command(filepath.Join(root, "bin", "shop"), args...)
 	cmd.Env = os.Environ()
-	out, outErr := os.OpenFile(filepath.Join(root, role+".out"),
+	out, outErr := os.OpenFile(filepath.Join(logDir(), role+".out"),
 		os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if outErr == nil {
 		cmd.Stdout, cmd.Stderr = out, out

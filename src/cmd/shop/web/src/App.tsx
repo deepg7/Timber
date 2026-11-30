@@ -23,6 +23,8 @@ interface Stats {
   leaderDown: boolean;
   paymentDown: boolean;
   checkoutDown: boolean;
+  shippingDown: boolean;
+  uniqueShipments: number;
   uniqueOrders: number;
   rate: number;
   lastOrderAt: number;
@@ -49,6 +51,8 @@ interface Ledger {
     uniqueCharges: number;
     duplicates: number;
     shipments: number;
+    uniqueShipped: number;
+    shippedCopies: number;
     revenueCents: number;
   };
 }
@@ -74,6 +78,8 @@ const BLANK: Stats = {
   leaderDown: false,
   paymentDown: false,
   checkoutDown: false,
+  shippingDown: false,
+  uniqueShipments: 0,
   uniqueOrders: 0,
   rate: 1,
   lastOrderAt: 0,
@@ -119,6 +125,47 @@ function ClusterPanel() {
   const brokerAct = (i: number, a: string) =>
     fetch(`/api/broker/${i}/${a}`, { method: "POST" }).catch(() => {});
 
+  const ctrlAct = (a: string) =>
+    fetch(`/api/controller/${a}`, { method: "POST" }).catch(() => {});
+
+  const [pfrom, setPfrom] = useState("b0");
+  const [pto, setPto] = useState("b1");
+  const names = [...Array(cluster?.brokers?.length ?? 3).keys()].map((i) => `b${i}`).concat("c");
+
+  // part cuts or heals both directions of the picked link in one click,
+  // applied through the same PUT the rules text uses.
+  const part = async (block: boolean) => {
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(rules || "{}");
+    } catch {
+      setMsg("rules text is not valid JSON — fix or Apply it first");
+      return;
+    }
+    const k1 = `${pfrom}->${pto}`;
+    const k2 = `${pto}->${pfrom}`;
+    if (block) {
+      for (const k of [k1, k2]) {
+        obj[k] = { ...((obj[k] ?? {}) as object), block: true };
+      }
+    } else {
+      delete obj[k1];
+      delete obj[k2];
+    }
+    const body = JSON.stringify(obj, null, 2);
+    const r = await fetch("/api/rules", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    if (r.ok) {
+      setRules(body);
+      setMsg(block ? `${pfrom} ↔ ${pto} cut — heal when ready` : `${pfrom} ↔ ${pto} healed`);
+    } else {
+      setMsg(`rejected: ${await r.text()}`);
+    }
+  };
+
   const applyRules = async () => {
     const r = await fetch("/api/rules", {
       method: "PUT",
@@ -150,8 +197,14 @@ function ClusterPanel() {
             <i aria-hidden="true" />
             controller
           </span>
+          <button onClick={() => ctrlAct("kill")} disabled={!cluster?.controller}>crash</button>
+          <button onClick={() => ctrlAct("restart")} disabled={cluster?.controller}>restart</button>
         </span>
       </div>
+      <p className="hint">
+        crashing the controller is safe while the leader is up — a failed
+        leader is not replaced until the controller is back.
+      </p>
 
       <h3 className="sect">Link rules</h3>
       <p className="hint">
@@ -169,8 +222,30 @@ function ClusterPanel() {
           Partition b0↔b1
         </button>
         <button onClick={() => preset({ "b0->b1": { drop: 0.3 } })}>Drop 30% b0→b1</button>
+        <select value={pfrom} onChange={(e) => setPfrom(e.target.value)}>
+          {names.map((n) => (
+            <option key={n}>{n}</option>
+          ))}
+        </select>
+        <span className="hint">↔</span>
+        <select value={pto} onChange={(e) => setPto(e.target.value)}>
+          {names.map((n) => (
+            <option key={n}>{n}</option>
+          ))}
+        </select>
+        <button className="danger" onClick={() => part(true)} disabled={pfrom === pto}>
+          Cut link
+        </button>
+        <button onClick={() => part(false)} disabled={pfrom === pto}>
+          Heal link
+        </button>
         {msg && <p className="hint">{msg}</p>}
       </div>
+      <p className="hint">
+        any pair, including the controller (c) — a leader cut from every
+        follower stalls writes until healed; a broker cut from the
+        controller cannot learn a new epoch.
+      </p>
 
       <h3 className="sect">Logs</h3>
       <div className="controls">
@@ -267,7 +342,7 @@ export default function App() {
     };
   }, []);
 
-  const act = (base: "leader" | "payment" | "checkout", a: "kill" | "restart") =>
+  const act = (base: "leader" | "payment" | "checkout" | "shipping", a: "kill" | "restart") =>
     fetch(`/api/${base}/${a}`, { method: "POST" }).then(loadStats).catch(() => {});
 
   const applyRate = () => {
@@ -340,15 +415,26 @@ export default function App() {
       )}
 
       <section className="tiles">
-        {STAGES.map(({ key, label }) => (
-          <article key={key} className={`tile ${key}`}>
-            <h2>
-              <i className={`dot ${key}`} aria-hidden="true" />
-              {label}
-            </h2>
-            <p className="count">{(key === "orders" ? stats.uniqueOrders : stats[key]).toLocaleString()}</p>
-          </article>
-        ))}
+        {STAGES.map(({ key, label }) => {
+          const records = key === "orders" ? stats.orders : stats[key];
+          const uniq =
+            key === "orders" ? stats.uniqueOrders : key === "payments" ? stats.uniqueCharges : stats.uniqueShipments;
+          const copies = records - uniq;
+          return (
+            <article key={key} className={`tile ${key}`}>
+              <h2>
+                <i className={`dot ${key}`} aria-hidden="true" />
+                {label}
+              </h2>
+              <p className="count">{uniq.toLocaleString()}</p>
+              <p className="copies">
+                {copies > 0
+                  ? `${copies.toLocaleString()} retry cop${copies === 1 ? "y" : "ies"} stored`
+                  : "no retry copies"}
+              </p>
+            </article>
+          );
+        })}
       </section>
 
 
@@ -368,6 +454,12 @@ export default function App() {
         </button>
         <button onClick={() => act("payment", "restart")} disabled={!stats.paymentDown}>
           Restart payment
+        </button>
+        <button className="danger" onClick={() => act("shipping", "kill")} disabled={stats.shippingDown}>
+          {stats.shippingDown ? "Shipping is down" : "Crash shipping"}
+        </button>
+        <button onClick={() => act("shipping", "restart")} disabled={!stats.shippingDown}>
+          Restart shipping
         </button>
         <button onClick={() => act("checkout", "kill")} disabled={stats.checkoutDown}>
           {stats.checkoutDown ? "Stream stopped — draining" : "Stop stream & drain"}
@@ -397,6 +489,13 @@ export default function App() {
               {f}
             </button>
           ))}
+        </div>
+        <div className="row head">
+          <span>stage</span>
+          <span className="id">order id</span>
+          <span className="what">event (local · global seq)</span>
+          <span className="amount">amount</span>
+          <span className="when">time</span>
         </div>
         {feed.filter((ev) => filter === "all" || ev.stage === filter).length === 0 && (
           <p className="empty">No events yet — place an order.</p>
@@ -432,11 +531,12 @@ export default function App() {
               <p className="count">{money(ledger?.totals.revenueCents ?? 0)}</p>
             </article>
             {[
-              ["Orders", ledger?.totals.orders],
+              ["Order records", ledger?.totals.orders],
               ["Unique orders", ledger?.totals.uniqueOrders],
-              ["Charges", ledger?.totals.charges],
-              ["Duplicates", ledger?.totals.duplicates],
+              ["Charge records", ledger?.totals.charges],
+              ["Retry copies not charged", ledger?.totals.duplicates],
               ["Shipments", ledger?.totals.shipments],
+              ["Retry copies not shipped", ledger?.totals.shippedCopies],
             ].map(([label, n]) => (
               <article key={label as string} className="tile">
                 <h2>{label}</h2>
@@ -456,13 +556,13 @@ export default function App() {
             <strong>{money(ledger?.totals.revenueCents ?? 0)}</strong>
             {(ledger?.totals.orders ?? 0) > (ledger?.totals.uniqueOrders ?? 0) && (
               <>
-                {" "}· {ledger?.totals.orders} records stored —{" "}
+                {" "}· {ledger?.totals.orders} order records stored,{" "}
                 {(ledger?.totals.orders ?? 0) - (ledger?.totals.uniqueOrders ?? 0)}{" "}
                 retry cop
                 {(ledger?.totals.orders ?? 0) - (ledger?.totals.uniqueOrders ?? 0) === 1
                   ? "y"
-                  : "ies"}{" "}
-                charged once
+                  : "ies"}
+                {" "}— every order charged once
               </>
             )}
           </p>
