@@ -31,7 +31,8 @@ trap 'rm -rf "$tmp"' EXIT
 (cd "$src" && go test -c -o "$tmp/harness.test" ./harness)
 harness() { (cd "$src/harness" && "$tmp/harness.test" "$@"); }
 
-mapfile -t known < <(harness -test.list '^Test' | grep -vx TestFailoverWindow)
+known=()
+while IFS= read -r line; do known+=("$line"); done < <(harness -test.list '^Test' | grep -vx TestFailoverWindow)
 if [[ $which == all ]]; then
 	tests=("${known[@]}")
 elif printf '%s\n' "${known[@]}" | grep -qx "$which"; then
