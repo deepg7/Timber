@@ -3,9 +3,11 @@
 // fixed-size records to one topic, one at a time. With -delivery, a waiting
 // reader also measures how long an acknowledged record takes to reach it.
 // -fill publishes a topic for the replay benchmark, and -replay has readers
-// replay it from the start while the publishers run. bench prints one CSV
-// row per run; -header prints the column names, those of -replay when it
-// is set.
+// replay it from the start while the publishers run. -recovery crashes a
+// broker, publishes more while it is down, restarts it, and measures how
+// long the broker takes to hold an identical copy again. bench prints one
+// CSV row per run; -header prints the column names, those of -replay or
+// -recovery when either is set.
 package main
 
 import (
@@ -43,12 +45,34 @@ func main() {
 	replayN := flag.Int("replay", 0, "replay this many records of the replay topic from the start with -readers readers, while the publishers publish at -rate")
 	readers := flag.Int("readers", 1, "with -replay, readers replaying at once; 0 runs the publishers alone for -duration")
 	batch := flag.Int("batch", 0, "with -replay, the most records one read returns; 0 lets the broker choose")
+	recoveryN := flag.Int("recovery", 0, "fill this many records, crash the -broker-index broker, publish -missed more while it is down, restart it, and measure the catch-up to an identical copy; needs -cluster")
+	missedN := flag.Int("missed", 0, "with -recovery, records published while the broker is down; default is -recovery")
+	brokerIndex := flag.Int("broker-index", 1, "with -recovery, the broker to crash and restart")
+	cluster := flag.String("cluster", "", "with -recovery, the cluster.sh path that kills and restarts brokers")
+	refDir := flag.String("ref-dir", "", "with -recovery, the data dir to compare against; default TIMBER_ROOT/b0")
+	recoverDir := flag.String("recover-dir", "", "with -recovery, the crashed broker's data dir; default TIMBER_ROOT/b1")
 	flag.Parse()
 
+	if *refDir == "" || *recoverDir == "" {
+		root := os.Getenv("TIMBER_ROOT")
+		if root == "" {
+			root = "/tmp/timber"
+		}
+		if *refDir == "" {
+			*refDir = root + "/b0"
+		}
+		if *recoverDir == "" {
+			*recoverDir = root + "/b1"
+		}
+	}
+
 	if *printHeader {
-		if *replayN > 0 {
+		switch {
+		case *replayN > 0:
 			fmt.Println(replayHeader)
-		} else {
+		case *recoveryN > 0:
+			fmt.Println(recoveryHeader)
+		default:
 			fmt.Println(header)
 		}
 		return
@@ -73,6 +97,20 @@ func main() {
 		return
 	case *replayN > 0:
 		row, err := replay(ctx, strings.Split(*brokers, ","), *readers, *replayN, *publishers, *size, *rate, *duration, *batch)
+		if err != nil {
+			fail(err)
+		}
+		fmt.Println(row)
+		return
+	case *recoveryN > 0:
+		missed := *missedN
+		if missed == 0 {
+			missed = *recoveryN
+		}
+		if *cluster == "" {
+			fail(errors.New("-recovery needs -cluster"))
+		}
+		row, err := recovery(ctx, strings.Split(*brokers, ","), *cluster, *refDir, *recoverDir, *brokerIndex, *recoveryN, missed, *publishers, *size)
 		if err != nil {
 			fail(err)
 		}
