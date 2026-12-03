@@ -20,8 +20,10 @@ import (
 type Op string
 
 const (
+	// Publish marks a publisher publishing one record.
 	Publish Op = "publish"
-	Read    Op = "read"
+	// Read marks a reader asking for its next batch of records.
+	Read Op = "read"
 	// Save marks a reader saving its positions (Positions) to its file.
 	Save Op = "save"
 	// Restart marks a reader starting over from its file. Positions is
@@ -36,6 +38,7 @@ const (
 // Phase says where in an operation an event was recorded.
 type Phase string
 
+// The phases an event can have.
 const (
 	Invoke Phase = "invoke" // the client is about to send the request
 	OK     Phase = "ok"     // the request succeeded

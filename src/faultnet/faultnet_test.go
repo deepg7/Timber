@@ -151,16 +151,16 @@ func TestJitterReorders(t *testing.T) {
 	c0, ch := pipe(t)
 	const k = 12
 	errs := make(chan error, k)
-	for i := 0; i < k; i++ {
+	for i := range k {
 		go func(i int) { errs <- n.Send(c0, "b1", pub(byte(i))) }(i)
 	}
-	for i := 0; i < k; i++ {
+	for range k {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}
 	}
 	var got []int
-	for i := 0; i < k; i++ {
+	for range k {
 		m := recv(t, ch, 3*time.Second)
 		got = append(got, int(m.(*timber.Publish).Data[0]))
 	}

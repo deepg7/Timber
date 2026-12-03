@@ -69,9 +69,9 @@ func publish(t *testing.T, addr, topic, data string) *timber.PublishAck {
 	return ack
 }
 
-func read(t *testing.T, addr string, positions map[string]uint64, max int) []timber.Record {
+func read(t *testing.T, addr string, positions map[string]uint64, limit int) []timber.Record {
 	t.Helper()
-	reply := call(t, addr, &timber.Read{Positions: positions, MaxRecords: max})
+	reply := call(t, addr, &timber.Read{Positions: positions, MaxRecords: limit})
 	batch, ok := reply.(*timber.ReadBatch)
 	if !ok {
 		t.Fatalf("read: got %T, want ReadBatch", reply)

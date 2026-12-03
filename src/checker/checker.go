@@ -411,7 +411,7 @@ type window struct {
 	start, end   time.Time
 }
 
-// overlaps reports whether w was in effect at any time from from to to.
+// overlaps reports whether w was in effect at any time between from and to.
 func (w window) overlaps(from, to time.Time) bool {
 	return w.start.Before(to) && (w.end.IsZero() || w.end.After(from))
 }

@@ -80,10 +80,10 @@ func (h *Harness) startLoad(l load) (stop func() []history.Event) {
 	h.readerCancel = make([]context.CancelFunc, l.readers)
 	h.readerStart = make([]func(), l.readers)
 	for i := range l.publishers {
-		h.startPublisher(&wg, ctx, i, l, rec)
+		h.startPublisher(ctx, &wg, i, l, rec)
 	}
 	for i := range l.readers {
-		h.startReader(&wg, ctx, i, l, rec)
+		h.startReader(ctx, &wg, i, l, rec)
 	}
 	h.wlMu.Unlock()
 
@@ -117,7 +117,7 @@ func (h *Harness) startLoad(l load) (stop func() []history.Event) {
 // startPublisher launches publisher i with a fresh client, so a publisher
 // started after a kill has a new unique publisher ID, as a restarted
 // publisher process would. The caller holds wlMu.
-func (h *Harness) startPublisher(wg *sync.WaitGroup, parent context.Context, i int, l load, rec *history.Recorder) {
+func (h *Harness) startPublisher(parent context.Context, wg *sync.WaitGroup, i int, l load, rec *history.Recorder) {
 	proc := fmt.Sprintf("pub-%d", i)
 	ctx, cancel := context.WithCancel(parent)
 	// A record sent again may be stored twice, and the checker allows
@@ -128,13 +128,13 @@ func (h *Harness) startPublisher(wg *sync.WaitGroup, parent context.Context, i i
 	})
 	rng := rand.New(rand.NewSource(h.seed + int64(i)))
 	h.pubCancel[i], h.pubKilled[i], h.pubGate[i] = cancel, false, nil
-	h.pubStart[i] = func() { h.startPublisher(wg, parent, i, l, rec) }
+	h.pubStart[i] = func() { h.startPublisher(parent, wg, i, l, rec) }
 	wg.Go(func() { h.publishLoop(ctx, i, proc, c, l, rng, rec) })
 }
 
 // startReader launches reader i, resuming from its positions file when it
 // has one, as a restarted reader does. The caller holds wlMu.
-func (h *Harness) startReader(wg *sync.WaitGroup, parent context.Context, i int, l load, rec *history.Recorder) {
+func (h *Harness) startReader(parent context.Context, wg *sync.WaitGroup, i int, l load, rec *history.Recorder) {
 	proc := fmt.Sprintf("reader-%d", i)
 	ctx, cancel := context.WithCancel(parent)
 	c := h.newClient(proc, nil)
@@ -143,7 +143,7 @@ func (h *Harness) startReader(wg *sync.WaitGroup, parent context.Context, i int,
 		rng = rand.New(rand.NewSource(h.seed + int64(l.publishers+i)))
 	}
 	h.readerCancel[i] = cancel
-	h.readerStart[i] = func() { h.startReader(wg, parent, i, l, rec) }
+	h.readerStart[i] = func() { h.startReader(parent, wg, i, l, rec) }
 	wg.Go(func() {
 		path := filepath.Join(h.dir, proc+".positions")
 		r, err := c.Resume(path)

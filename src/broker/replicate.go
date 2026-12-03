@@ -26,6 +26,7 @@
 // the follower's acks go through the fault rules for the link back to the
 // leader, and the leader can tell the ack to its latest Append from a copy
 // the link delayed or duplicated.
+
 package broker
 
 import (

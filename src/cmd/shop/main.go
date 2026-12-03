@@ -103,7 +103,7 @@ func main() {
 	var err error
 	switch *role {
 	case "checkout":
-		err = runCheckout(ctx, addrs, *rate, *state)
+		err = runCheckout(ctx, addrs, *rate)
 	case "payment":
 		err = runPayment(ctx, addrs, *state)
 	case "shipping":
@@ -164,7 +164,9 @@ func openReader(c *client.Client, state, role string, topics ...string) (*client
 			log.Printf("shop: %s resumed its position", role)
 			return r, path
 		}
-		os.MkdirAll(state, 0o755)
+		if err := os.MkdirAll(state, 0o755); err != nil {
+			log.Printf("shop: %s cannot save its position: %v", role, err)
+		}
 	}
 	from := map[string]uint64{}
 	for _, t := range topics {
@@ -177,7 +179,7 @@ func openReader(c *client.Client, state, role string, topics ...string) (*client
 
 // runCheckout publishes orders: one every 1/rate seconds while rate is
 // set, plus HTTP POST /api/order when an addr is given.
-func runCheckout(ctx context.Context, addrs []string, rate float64, state string) error {
+func runCheckout(ctx context.Context, addrs []string, rate float64) error {
 	c := open("checkout", addrs)
 	defer c.Close()
 	s := &publisher{client: c, start: time.Now().UnixMilli()}
@@ -543,8 +545,7 @@ type dash struct {
 // apply folds one committed record into the counts and pushes the event.
 func (d *dash) apply(rec timber.Record) {
 	var o order
-	json.Unmarshal(rec.Data, &o)
-	if o.OrderID == "" {
+	if json.Unmarshal(rec.Data, &o) != nil || o.OrderID == "" {
 		return
 	}
 	ev := event{
@@ -931,14 +932,15 @@ func (d *dash) handleController(action string) http.HandlerFunc {
 func (d *dash) handleLogs(w http.ResponseWriter, req *http.Request) {
 	target := req.URL.Query().Get("target")
 	path := ""
-	if strings.HasPrefix(target, "b") {
-		if i, err := strconv.Atoi(target[1:]); err == nil && i >= 0 && i < d.brokers {
-			path = filepath.Join(logDir(), fmt.Sprintf("b%d.out", i))
-		}
-	} else if target == "c" {
-		path = filepath.Join(logDir(), "c.out")
-	} else if target == "checkout" || target == "payment" || target == "shipping" || target == "email" || target == "dashboard" {
+	switch target {
+	case "c", "checkout", "payment", "shipping", "email", "dashboard":
 		path = filepath.Join(logDir(), target+".out")
+	default:
+		if n, ok := strings.CutPrefix(target, "b"); ok {
+			if i, err := strconv.Atoi(n); err == nil && i >= 0 && i < d.brokers {
+				path = filepath.Join(logDir(), fmt.Sprintf("b%d.out", i))
+			}
+		}
 	}
 	if path == "" {
 		http.Error(w, "unknown target", http.StatusNotFound)
@@ -1116,8 +1118,7 @@ func (d *dash) handleRole(role, action string) http.HandlerFunc {
 // errStatus picks the HTTP status for a role-control failure: 409 when
 // the complaint is about missing state, 500 otherwise.
 func errStatus(err error) int {
-	var conflict *stateError
-	if errors.As(err, &conflict) {
+	if _, ok := errors.AsType[*stateError](err); ok {
 		return http.StatusConflict
 	}
 	return http.StatusInternalServerError
@@ -1168,8 +1169,10 @@ func (d *dash) relaunch(role string) error {
 	if err != nil {
 		return err
 	}
-	os.WriteFile(filepath.Join(root, "shop-"+role+".pid"),
-		[]byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+	if err := os.WriteFile(filepath.Join(root, "shop-"+role+".pid"),
+		[]byte(strconv.Itoa(cmd.Process.Pid)), 0o644); err != nil {
+		log.Printf("shop: cannot save %s's pid: %v", role, err)
+	}
 	log.Printf("shop: dashboard restarted %s as pid %d", role, cmd.Process.Pid)
 	return nil
 }

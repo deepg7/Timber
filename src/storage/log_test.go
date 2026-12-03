@@ -43,7 +43,7 @@ func mustAppend(t *testing.T, l *Log, recs ...timber.Record) {
 func contents(t *testing.T, l *Log) []timber.Record {
 	t.Helper()
 	var recs []timber.Record
-	for pos := uint64(0); pos < l.Len(); pos++ {
+	for pos := range l.Len() {
 		r, err := l.Get(pos)
 		if err != nil {
 			t.Fatalf("get %d: %v", pos, err)
