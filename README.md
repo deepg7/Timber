@@ -162,28 +162,73 @@ err = r.SavePosition(path)                       // written atomically
 
 ### Running a cluster
 
-You need Go 1.27, plus Node.js and npm for the demo dashboard only.
+You need Go 1.27, plus Node.js and npm for the demo dashboard only. Commands in this section run from the repository root.
 
 ```sh
-src/scripts/cluster.sh start 3     # build, start 3 brokers and the controller, wait for a leader
-/tmp/timber/bin/timber publish -t orders hello world   # two records: "hello" and "world"
-/tmp/timber/bin/timber read -from orders=0             # print orders from #0, exit once caught up
-src/scripts/cluster.sh kill 0      # crash broker 0 (SIGKILL); the controller fails over
-src/scripts/cluster.sh restart 0   # it rejoins as a follower and catches up
+src/scripts/cluster.sh start 3     # build, then start 3 brokers (any N, e.g. 1 or 5) and the controller on empty logs
 src/scripts/cluster.sh stop        # stop everything, keeping the logs
+src/scripts/cluster.sh resume      # start everything again on the existing logs
+src/scripts/cluster.sh kill 0      # crash broker 0 (SIGKILL); if it led, the controller replaces it
+src/scripts/cluster.sh restart 0   # start broker 0 again on its log; it rejoins as a follower and catches up
+src/scripts/cluster.sh kill c      # crash the controller
+src/scripts/cluster.sh restart c   # start it again on its saved epoch and leader
+grep 'leader is' /tmp/timber/c.out | tail -1   # which broker leads now (broker 0 on a new cluster)
 ```
 
-- Broker i listens on `127.0.0.1:(7000+i)`. Data lives in `$TIMBER_ROOT`, which defaults to `/tmp/timber`.
-- `cluster.sh` also supports `resume`, which restarts everything on its existing logs, and `kill c` / `restart c` for the controller.
-- To inject faults by hand, write per-link rules to `$TIMBER_ROOT/rules.json`. Every process rereads the file every 100 ms. See `src/faultnet/rules.example.json` for the format.
+- Broker i listens on `127.0.0.1:(7000+i)`.
+- Everything lives in `$TIMBER_ROOT`, which defaults to `/tmp/timber`:
+  - each broker's log in `b<i>/`, and the controller's saved state in `c/`;
+  - the binaries in `bin/`;
+  - each process's output and PID in `b<i>.out`, `b<i>.pid`, `c.out` and `c.pid`. Set `TIMBER_LOG_DIR` to put the `.out` files elsewhere.
+- `start` deletes `$TIMBER_ROOT` first. Use `resume` to keep the data.
 
-The command-line client:
+### The command-line client
 
+```sh
+T=/tmp/timber/bin/timber
+$T publish -t orders hello world               # two records, "hello" and "world"; prints each one's orders#n @position
+seq 1 100 | $T publish -t orders               # with no data arguments, one record per line of stdin
+$T read -from orders=0                         # print orders from #0, and exit once caught up
+$T read -from orders=5,payments=0 -follow      # two topics, merged by global position; keep waiting (Ctrl-C to stop)
+$T read -from orders=0 -pos /tmp/orders.pos    # save positions after each batch; run it again to continue from them
+$T dump -data /tmp/timber/b1                   # print broker 1's log straight from disk, epoch-start records included
 ```
-timber publish [-b brokers] -t topic [data ...]      # no data arguments: one record per line of stdin
-timber read [-b brokers] -from topic=n,... [-follow] [-pos file]
-timber dump -data dir                                # print a broker's log from disk
+
+- `read` and `dump` print one record per line, as `topic#n @position publisherID/seq "data"`.
+- `-b` takes a comma-separated list of broker addresses. The default is ports 7000 to 7004 on localhost.
+- While the `-pos` file exists, `read` ignores `-from` and continues from the saved positions.
+
+### Injecting faults by hand
+
+Every broker and the controller reread `$TIMBER_ROOT/rules.json` every 100 ms. Each rule applies to messages sent on one link, named `b<i>` for broker i and `c` for the controller. Cutting a link both ways needs two rules. See `src/faultnet/rules.example.json` for the format.
+
+```sh
+R=/tmp/timber/rules.json
+echo '{"b0->b1":{"block":true},"b1->b0":{"block":true}}' > $R   # cut b0 and b1 apart, both ways
+echo '{"c->b0":{"block":true},"b0->c":{"block":true}}' > $R     # cut the controller off from b0, which gets replaced if it leads
+echo '{"b0->b2":{"drop":0.2,"delay":"5ms","jitter":"10ms","dup":0.1}}' > $R   # a lossy, slow, duplicating link
+echo '{}' > $R                                                  # heal every link
+kill -STOP $(cat /tmp/timber/b0.pid)   # freeze broker 0; a frozen leader is replaced after 1 s
+kill -CONT $(cat /tmp/timber/b0.pid)   # thaw it; a replaced leader steps down and follows
 ```
+
+The command-line client applies no rules, so its own links can't be cut this way.
+
+### Running the processes yourself
+
+Run the binaries directly for settings `cluster.sh` doesn't expose, such as the detection timeout:
+
+```sh
+(cd src && go build -o /tmp/mytimber/bin/ ./cmd/...)
+P=127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
+for i in 0 1 2; do /tmp/mytimber/bin/broker -id $i -peers $P -data /tmp/mytimber/b$i & done
+/tmp/mytimber/bin/controller -peers $P -data /tmp/mytimber/c -detect 500ms -heartbeat 100ms &
+```
+
+| Binary | Flags |
+|---|---|
+| `broker` | `-id`, `-peers`, `-data`; optional: `-poll-timeout` (30 s), `-faults` (a rules file), `-seed` |
+| `controller` | `-peers`, `-data`; optional: `-detect` (1 s), `-heartbeat` (200 ms), `-faults`, `-seed` |
 
 ### The demo
 
@@ -192,22 +237,40 @@ The demo is an online shop whose services talk only through Timber topics. Check
 Each service resumes from its saved position after a crash. Payment and shipping skip orders they have already handled, which they find by rereading their own output topic. So every order is charged once and shipped once, even through failovers.
 
 ```sh
-src/scripts/demo.sh [orders per second]   # cluster, services and dashboard at http://localhost:8080
-src/scripts/demo-stop.sh                  # stop it, keeping logs and saved positions
+src/scripts/demo.sh                      # cluster, services and dashboard at http://localhost:8080; 1 order/s
+src/scripts/demo.sh 5                    # the same, at 5 orders/s
+tail -f demo/logs/*.out                  # follow every process's log
+/tmp/timber/bin/shop -role analytics     # replay payments from #0 and print the total revenue
+src/scripts/demo-stop.sh                 # stop it all, keeping logs and saved positions
 ```
 
-From the dashboard you can crash and restart the leader and each service, and run a final check that every order was charged and shipped exactly once. Process logs go to `demo/logs/`.
+- From the dashboard you can:
+  - crash and restart the leader and each service;
+  - stop the order stream and let the services drain;
+  - run a final check that every order was charged and shipped exactly once.
+- `demo.sh` starts a fresh cluster in `$TIMBER_ROOT`, deleting what was there. It exits and leaves everything running.
+- The first run installs the dashboard's npm packages.
 
 ## Testing
 
 ```sh
 cd src
 go vet ./...
-go test -race -short ./...           # what CI runs: 3 brokers, short faults
-go test ./...                        # the full run: 3 and 5 brokers
-scripts/scenarios.sh all 10          # every cluster test over seeds 1 to 10
-scripts/scenarios.sh TestLeaderKill 100
+go test -race -short ./...                    # what CI runs: 3 brokers, short faults
+go test -timeout 30m ./...                    # the full run: 3 and 5 brokers
+go test $(go list ./... | grep -v /harness)   # unit tests only, without the cluster tests
+go test -list . ./harness                     # list the cluster tests
+go test -run TestLeaderKill -v ./harness      # one cluster test, with its log
+TIMBER_SEED=7 go test -run TestLeaderKill -v ./harness                     # rerun a test with a given seed
+TIMBER_DURATION=3m go test -run TestRandomFaults -v -timeout 0 ./harness   # a longer random mix of faults
+scripts/scenarios.sh all 10                   # every cluster test over seeds 1 to 10
+scripts/scenarios.sh TestLeaderKill 100       # one test over seeds 1 to 100
+TIMBER_DURATION=3m scripts/scenarios.sh TestRandomFaults 20
 ```
+
+- **Timeouts.** The full run takes close to Go's default 10-minute test timeout, so the command above raises it.
+- **Ports.** The cluster tests use ports from 7000. Stop any `cluster.sh` cluster first, or set `TIMBER_PORT_BASE`.
+- **Failed runs.** A failed cluster test keeps its run directory (process logs, data and fault schedule). The test log prints its path, under `timber-run-*` in the temp directory.
 
 - **Real processes.** The harness (`src/harness`) runs every broker and the controller as a separate process. It can kill them, freeze and thaw them (`SIGSTOP`/`SIGCONT`), restart them, and leave a half-written record at the end of a stopped broker's log.
 - **Link faults.** Block, drop, delay, jitter and duplicate rules apply per link. The links covered are broker to broker, controller to broker, and client to broker.
@@ -232,6 +295,34 @@ scripts/scenarios.sh TestLeaderKill 100
 | `src/scripts/replay.sh` | 1 to 16 readers replaying 100,000 records while publishers run |
 | `src/scripts/recovery.sh` | How long a restarted broker takes to catch up on 1k, 10k and 100k missed records |
 | `go test -run TestFailoverWindow -v ./harness` | The failover window for each detection timeout, run from `src/` |
+
+```sh
+cd src
+scripts/bench.sh > bench.csv                  # 30 s per setting; prints its CSV
+scripts/bench.sh 10s                          # 10 s per setting
+RUNS=5 scripts/bench.sh                       # every setting 5 times, for medians
+scripts/replay.sh                             # the first run fills the topic (about 15 minutes); later runs reuse it
+RECORDS=10000 scripts/replay.sh               # a smaller topic, for a quick try
+RUNS=3 scripts/replay.sh                      # every reader count 3 times
+scripts/recovery.sh                           # 1k, 10k and 100k missed records
+RECORDS="1000 10000" scripts/recovery.sh      # skip the slow 100k size
+go test -run TestFailoverWindow -v ./harness                                # 10 crashes per detection timeout
+TIMBER_CRASHES=100 go test -run TestFailoverWindow -v -timeout 0 ./harness  # the full sweep, as recorded
+```
+
+- **Where results go.**
+  - `bench.sh` prints CSV.
+  - `replay.sh` and `recovery.sh` also save theirs to `docs/data/`; set `OUT=file` to change where.
+  - The failover test prints one CSV row per detection timeout in its log.
+- **Run one at a time.** Each script starts its own cluster on ports 7000 and up, so don't run two at once, or alongside another cluster.
+  - `bench.sh` uses `/tmp/timber` and deletes what was there.
+  - `replay.sh` and `recovery.sh` use `/tmp/timber-replay` and `/tmp/timber-recovery`.
+- **Measuring your own cluster.** Run the benchmark driver directly. `-rate 0` publishes as fast as possible, and `-size` sets the record size:
+
+  ```sh
+  /tmp/timber/bin/bench -header
+  /tmp/timber/bin/bench -b 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 -publishers 4 -rate 100 -duration 30s -delivery
+  ```
 
 All processes ran on one machine sharing one disk, with 0.5 ms of delay added to every broker-to-broker message. Normal load was 3 brokers, 4 publishers, 1 KB records and 100 records/s in total.
 
