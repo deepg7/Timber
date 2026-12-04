@@ -122,8 +122,8 @@ machine speed.
 | records | records in the log before the crash |
 | missed | records published while the broker was down — the work its catch-up must do |
 | size_bytes | record size in bytes |
-| seconds | restart to identical copy of the leader's log |
-| records_per_s | missed records per second of catch-up |
+| seconds | wall-clock from the restart command until the broker's on-disk log is identical to the leader's again (includes process boot and the recovery scan) |
+| records_per_s | missed ÷ seconds — how fast the broker copied the records it missed while down |
 
 ## Environment
 
