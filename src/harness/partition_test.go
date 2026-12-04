@@ -213,7 +213,7 @@ func TestControllerCutFromLeader(t *testing.T) {
 // started when the leader went unheard reaches the brokers, and it
 // appoints a leader for it.
 func TestControllerCutOff(t *testing.T) {
-	testCut(t, 1800, keepsServing, func(h *Harness, leader int) {
+	testCut(t, 1800, keepsServing, func(h *Harness, _ int) {
 		h.SetRule(block, h.linksOf("c")...)
 	}, nil)
 }
@@ -276,7 +276,7 @@ func TestClientCutFromLeader(t *testing.T) {
 // that no client took a stale reply as its acknowledgement: its record
 // would not be where the acknowledgement says.
 func TestMessyAllLinks(t *testing.T) {
-	testCut(t, 2100, keepsServing, func(h *Harness, leader int) {
+	testCut(t, 2100, keepsServing, func(h *Harness, _ int) {
 		h.SetRule(messy, h.allLinks()...)
 	}, nil)
 }

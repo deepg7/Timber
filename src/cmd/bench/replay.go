@@ -56,9 +56,9 @@ func fill(ctx context.Context, brokers []string, publishers, size, n int) error 
 	return <-errs // nil when no publisher failed
 }
 
-// replay has readers read the first records records of the replay topic
-// from the start, all at once, while the publishers publish at rate to
-// another topic, and returns the CSV row. The publishers stop when the
+// replay has readers each read the replay topic from the start, up to the
+// given number of records, all at once, while the publishers publish at
+// rate to another topic, and returns the CSV row. The publishers stop when the
 // last reader finishes. With no readers, they run for duration instead,
 // which gives the publish latency without a replay. batch caps the records
 // one read returns; 0 lets the broker choose.

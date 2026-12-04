@@ -111,7 +111,7 @@ func (n *Net) SendFrame(conn net.Conn, to string, h timber.Header, msg timber.Me
 	if n.chance(r.Dup) {
 		copies = 2
 	}
-	for i := 0; i < copies; i++ {
+	for range copies {
 		if d := n.sampleDelay(r); d > 0 {
 			time.Sleep(d)
 		}

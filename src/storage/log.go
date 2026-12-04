@@ -245,7 +245,7 @@ func (l *Log) Epoch() uint64 {
 func (l *Log) SaveEpoch(e uint64) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err := WriteFileAtomic(l.dir, epochName, []byte(fmt.Sprintln(e))); err != nil {
+	if err := WriteFileAtomic(l.dir, epochName, fmt.Appendln(nil, e)); err != nil {
 		return err
 	}
 	l.epoch = e

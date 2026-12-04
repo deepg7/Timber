@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -346,8 +347,7 @@ func (b *Broker) setCommit() {
 	if b.lead == nil {
 		return
 	}
-	counts := append([]uint64(nil), b.stored...)
-	sort.Slice(counts, func(i, j int) bool { return counts[i] < counts[j] })
+	counts := slices.Sorted(slices.Values(b.stored))
 	c := counts[(len(counts)-1)/2]
 	if c <= b.commit {
 		return
@@ -370,11 +370,11 @@ func (b *Broker) read(m *timber.Read) (timber.Message, error) {
 	if _, ok := m.Positions[timber.EpochTopic]; ok {
 		return nil, fmt.Errorf("broker: cannot read topic %q", timber.EpochTopic)
 	}
-	max := m.MaxRecords
-	if max <= 0 {
-		max = defaultMaxRecords
+	limit := m.MaxRecords
+	if limit <= 0 {
+		limit = defaultMaxRecords
 	}
-	max = min(max, maxBatchRecords)
+	limit = min(limit, maxBatchRecords)
 	deadline := time.Now().Add(b.pollTimeout)
 	for {
 		b.mu.Lock()
@@ -384,7 +384,7 @@ func (b *Broker) read(m *timber.Read) (timber.Message, error) {
 		}
 		var recs []timber.Record
 		if b.commit > b.lead.start {
-			recs = b.committed(m.Positions, max)
+			recs = b.committed(m.Positions, limit)
 		}
 		ch := b.commitCh
 		b.mu.Unlock()
@@ -400,12 +400,13 @@ func (b *Broker) read(m *timber.Read) (timber.Message, error) {
 
 // committed collects the records a read can serve: for each requested
 // topic, its records from the requested number up to the commit index,
-// until the batch holds maxBatchBytes of data. Called with mu held.
-func (b *Broker) committed(positions map[string]uint64, max int) []timber.Record {
+// until the batch holds limit records or maxBatchBytes of data. Called
+// with mu held.
+func (b *Broker) committed(positions map[string]uint64, limit int) []timber.Record {
 	var all []timber.Record
 	size := 0 // bytes of record data in all
 	for topic, from := range positions {
-		for n := from; uint64(len(all)) < uint64(max); n++ {
+		for n := from; uint64(len(all)) < uint64(limit); n++ {
 			pos, ok := b.log.TopicPos(topic, n)
 			if !ok || pos >= b.commit {
 				break // not stored yet, or stored but not committed
@@ -422,8 +423,8 @@ func (b *Broker) committed(positions map[string]uint64, max int) []timber.Record
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].GlobalPos < all[j].GlobalPos })
-	if len(all) > max {
-		all = all[:max]
+	if len(all) > limit {
+		all = all[:limit]
 	}
 	return all
 }
