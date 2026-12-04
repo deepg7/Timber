@@ -151,18 +151,54 @@ A publish that returns an error has an **unknown** outcome: the record may have 
 ### Go client
 
 ```go
-c, _ := client.New([]string{"127.0.0.1:7000", "127.0.0.1:7001", "127.0.0.1:7002"}, client.Options{})
+import (
+	"context"
+	"log"
 
-ack, err := c.Publish(ctx, "orders", data) // returns once committed: ack.TopicNum, ack.GlobalPos
+	"p3/client"
+)
 
-r := c.NewReader(map[string]uint64{"orders": 0}) // or c.Resume(path) after a restart
-recs, err := r.Next(ctx)                         // waits until at least one record is committed
-err = r.SavePosition(path)                       // written atomically
+func main() {
+	ctx := context.Background() // nothing cancels these calls; see below for other choices
+
+	// Every broker's address. client.Options{} takes the defaults.
+	c, err := client.New([]string{"127.0.0.1:7000", "127.0.0.1:7001", "127.0.0.1:7002"}, client.Options{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer c.Close()
+
+	ack, err := c.Publish(ctx, "orders", []byte("order 42")) // returns once committed
+	if err != nil {
+		log.Fatal(err) // the outcome is unknown: the record may or may not be stored
+	}
+	log.Printf("stored as orders#%d at @%d", ack.TopicNum, ack.GlobalPos)
+
+	r := c.NewReader(map[string]uint64{"orders": 0}) // from orders#0; or c.Resume("orders.pos") after a restart
+	defer r.Close()
+	recs, err := r.Next(ctx) // waits until at least one record is committed
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, rec := range recs {
+		log.Printf("%s#%d: %s", rec.Topic, rec.TopicNum, rec.Data)
+	}
+	if err := r.SavePosition("orders.pos"); err != nil { // written atomically
+		log.Fatal(err)
+	}
+}
 ```
+
+Every call that talks to the cluster takes a `context.Context` from Go's standard library. It lets the caller stop the call:
+
+- `context.Background()` never cancels, so the call runs until it succeeds or the client gives up.
+- `context.WithTimeout` or `context.WithCancel` bound or stop the call. It then returns the context's error. For a `Next` waiting on the leader, cancelling closes the connection, so it returns at once.
+- Separately from the context, a call gives up after `Options.Deadline` (10 s by default) of failed attempts.
+- A publish that was cancelled has an unknown outcome, like any other publish error.
 
 ### Running a cluster
 
-You need Go 1.27, plus Node.js and npm for the demo dashboard only. Commands in this section run from the repository root.
+You need Go 1.27.1 or later (as `src/go.mod` requires), plus Node.js and npm for the demo dashboard only. Commands in this section run from the repository root.
 
 ```sh
 src/scripts/cluster.sh start 3     # build, then start 3 brokers (any N, e.g. 1 or 5) and the controller on empty logs
@@ -178,22 +214,23 @@ grep 'leader is' /tmp/timber/c.out | tail -1   # which broker leads now (broker 
 - Broker i listens on `127.0.0.1:(7000+i)`.
 - Everything lives in `$TIMBER_ROOT`, which defaults to `/tmp/timber`:
   - each broker's log in `b<i>/`, and the controller's saved state in `c/`;
-  - the binaries in `bin/`;
+  - the binaries the scripts run, in `bin/` (you don't need them directly);
   - each process's output and PID in `b<i>.out`, `b<i>.pid`, `c.out` and `c.pid`. Set `TIMBER_LOG_DIR` to put the `.out` files elsewhere.
 - `start` deletes `$TIMBER_ROOT` first. Use `resume` to keep the data.
 
 ### The command-line client
 
 ```sh
-T=/tmp/timber/bin/timber
-$T publish -t orders hello world               # two records, "hello" and "world"; prints each one's orders#n @position
-seq 1 100 | $T publish -t orders               # with no data arguments, one record per line of stdin
-$T read -from orders=0                         # print orders from #0, and exit once caught up
-$T read -from orders=5,payments=0 -follow      # two topics, merged by global position; keep waiting (Ctrl-C to stop)
-$T read -from orders=0 -pos /tmp/orders.pos    # save positions after each batch; run it again to continue from them
-$T dump -data /tmp/timber/b1                   # print broker 1's log straight from disk, epoch-start records included
+timber() { go -C src run ./cmd/timber "$@"; }      # run the client from source; Go caches the build after the first use
+timber publish -t orders hello world               # two records, "hello" and "world"; prints each one's orders#n @position
+seq 1 100 | timber publish -t orders               # with no data arguments, one record per line of stdin
+timber read -from orders=0                         # print orders from #0, and exit once caught up
+timber read -from orders=5,payments=0 -follow      # two topics, in global order within each batch; keep waiting (Ctrl-C to stop)
+timber read -from orders=0 -pos /tmp/orders.pos    # save positions after each batch; run it again to continue from them
+timber dump -data /tmp/timber/b1                   # print broker 1's log straight from its data directory, epoch-start records included
 ```
 
+- `go -C src` runs the program from `src/`, so give file arguments (`-pos`, `-data`) as absolute paths.
 - `read` and `dump` print one record per line, as `topic#n @position publisherID/seq "data"`.
 - `-b` takes a comma-separated list of broker addresses. The default is ports 7000 to 7004 on localhost.
 - While the `-pos` file exists, `read` ignores `-from` and continues from the saved positions.
@@ -216,13 +253,15 @@ The command-line client applies no rules, so its own links can't be cut this way
 
 ### Running the processes yourself
 
-Run the binaries directly for settings `cluster.sh` doesn't expose, such as the detection timeout:
+Run the processes directly for settings `cluster.sh` doesn't expose, such as the detection timeout. Build them first, rather than using `go run`, so signals such as `kill -9` and `kill -STOP` reach the broker itself and not a `go run` wrapper:
 
 ```sh
-(cd src && go build -o /tmp/mytimber/bin/ ./cmd/...)
+bin=$(mktemp -d) data=$(mktemp -d)                      # a fresh directory each for the binaries and the data
+go -C src build -o "$bin/" ./cmd/broker ./cmd/controller
 P=127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002
-for i in 0 1 2; do /tmp/mytimber/bin/broker -id $i -peers $P -data /tmp/mytimber/b$i & done
-/tmp/mytimber/bin/controller -peers $P -data /tmp/mytimber/c -detect 500ms -heartbeat 100ms &
+for i in 0 1 2; do "$bin/broker" -id $i -peers $P -data "$data/b$i" & done
+"$bin/controller" -peers $P -data "$data/c" -detect 500ms -heartbeat 100ms &
+kill $(jobs -p)                                         # stop them all
 ```
 
 | Binary | Flags |
@@ -240,7 +279,7 @@ Each service resumes from its saved position after a crash. Payment and shipping
 src/scripts/demo.sh                      # cluster, services and dashboard at http://localhost:8080; 1 order/s
 src/scripts/demo.sh 5                    # the same, at 5 orders/s
 tail -f demo/logs/*.out                  # follow every process's log
-/tmp/timber/bin/shop -role analytics     # replay payments from #0 and print the total revenue
+go -C src run ./cmd/shop -role analytics # replay payments from #0 and print the total revenue
 src/scripts/demo-stop.sh                 # stop it all, keeping logs and saved positions
 ```
 
@@ -320,8 +359,8 @@ TIMBER_CRASHES=100 go test -run TestFailoverWindow -v -timeout 0 ./harness  # th
 - **Measuring your own cluster.** Run the benchmark driver directly. `-rate 0` publishes as fast as possible, and `-size` sets the record size:
 
   ```sh
-  /tmp/timber/bin/bench -header
-  /tmp/timber/bin/bench -b 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 -publishers 4 -rate 100 -duration 30s -delivery
+  go -C src run ./cmd/bench -header
+  go -C src run ./cmd/bench -b 127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002 -publishers 4 -rate 100 -duration 30s -delivery
   ```
 
 All processes ran on one machine sharing one disk, with 0.5 ms of delay added to every broker-to-broker message. Normal load was 3 brokers, 4 publishers, 1 KB records and 100 records/s in total.
